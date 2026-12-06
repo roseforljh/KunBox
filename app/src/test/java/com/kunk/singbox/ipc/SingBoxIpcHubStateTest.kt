@@ -21,6 +21,16 @@ class SingBoxIpcHubStateTest {
 
         assertFalse(readyWithOldLabel.persistenceKey() == confirmed.persistenceKey())
         assertFalse(confirmed.persistenceKey() == confirmed.copy(activeLabel = "").persistenceKey())
+        assertFalse(
+            confirmed.persistenceKey() == confirmed.copy(
+                readiness = confirmed.readiness.copy(coreReady = true)
+            ).persistenceKey()
+        )
+        assertFalse(
+            confirmed.persistenceKey() == confirmed.copy(
+                readiness = confirmed.readiness.copy(tunEstablished = true)
+            ).persistenceKey()
+        )
         assertEquals(
             confirmed.persistenceKey(),
             confirmed.copy(

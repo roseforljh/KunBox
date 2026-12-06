@@ -31,11 +31,12 @@ internal fun SingBoxService.createPlatformCallbacks(): PlatformInterfaceImpl.Cal
                 underlyingNetwork = network,
                 reuseExisting = true,
                 serviceInstanceId = SingBoxIpcHub.serviceInstanceId(),
-                runtimeGeneration = VpnStateStore.getRuntimeStateSnapshot().generation,
+                runtimeGeneration = SingBoxIpcHub.currentStateGeneration().takeIf { it > 0L }
+                    ?: VpnStateStore.getRuntimeStateSnapshot().generation,
                 expectedPerAppPolicyRevision = pendingPerAppPolicyRevision,
                 requestId = pendingAppRouteRequestId,
                 configDigest = pendingConfigDigest.ifBlank {
-                    coreManager.currentConfigContent?.let { ConfigRepository.sha256(it) }.orEmpty()
+                    coreManager.currentOrPendingRawConfigContent()?.let { ConfigRepository.sha256(it) }.orEmpty()
                 },
                 appRoutingDigest = pendingAppRoutingDigest.ifBlank {
                     coreManager.currentSettings?.let { ConfigRepository.appRoutingDigest(it) }.orEmpty()

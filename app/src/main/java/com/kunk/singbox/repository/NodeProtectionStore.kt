@@ -266,8 +266,19 @@ internal object NodeProtectionStore {
         return runtimeMappingSnapshot()?.mappings.orEmpty()
     }
 
+    fun stagedMappings(requestId: String): Map<String, RuntimeNodeRef> {
+        if (requestId.isBlank()) return emptyMap()
+        return readCandidateSnapshot(requestId)?.mappings.orEmpty()
+    }
+
     fun runtimeConfigMatches(configContent: String): Boolean {
         val snapshot = runtimeMappingSnapshot() ?: return false
+        return snapshot.configSha256.isNotBlank() && snapshot.configSha256 == runtimeConfigFingerprint(configContent)
+    }
+
+    fun stagedConfigMatches(requestId: String, configContent: String): Boolean {
+        if (requestId.isBlank()) return false
+        val snapshot = readCandidateSnapshot(requestId) ?: return false
         return snapshot.configSha256.isNotBlank() && snapshot.configSha256 == runtimeConfigFingerprint(configContent)
     }
 

@@ -375,4 +375,91 @@ class VpnServiceManagerTest {
         assertTrue(body.contains("VpnStateStore.setManuallyStopped(false)"))
         assertFalse(body.contains("VpnStateStore.setManuallyStopped(true)"))
     }
+
+    @Test
+    @Suppress("LongMethod")
+    fun vpnPerAppPolicyConfirmationRequiresHealthyRunningDataPlane() {
+        val generation = com.kunk.singbox.repository.ConfigRepository.ConfigGenerationResult(
+            path = "running_config_candidate_req-1.json",
+            activeNodeTag = "node",
+            outboundTags = setOf("node"),
+            requestId = "req-1",
+            configDigest = "cfg-digest",
+            appRoutingDigest = "route-digest"
+        )
+        val readiness = DataPlaneReadinessSnapshot(
+            status = DataPlaneStatus.BLOCKING,
+            coreReady = true,
+            tunEstablished = true,
+            recoveryActive = false,
+            serviceInstanceId = "vpn-service-1"
+        )
+        val applied = VpnStateStore.AppliedPerAppPolicySnapshot(
+            revision = 9L,
+            digest = "policy-digest",
+            serviceInstanceId = "vpn-service-1",
+            runtimeGeneration = 100L,
+            requestId = generation.requestId,
+            configDigest = generation.configDigest,
+            appRoutingDigest = generation.appRoutingDigest
+        )
+        val runtime = VpnStateStore.RuntimeStateSnapshot(
+            generation = 101L,
+            stateOrdinal = ServiceState.RUNNING.ordinal,
+            lastError = "",
+            manuallyStopped = false,
+            readiness = readiness
+        )
+
+        assertTrue(
+            VpnServiceManager.isVpnPerAppPolicyConfirmationSatisfied(
+                targetRevision = 9L,
+                targetDigest = "policy-digest",
+                targetRoutingDigest = "route-digest",
+                generation = generation,
+                applied = applied,
+                runtime = runtime
+            )
+        )
+        assertFalse(
+            VpnServiceManager.isVpnPerAppPolicyConfirmationSatisfied(
+                targetRevision = 9L,
+                targetDigest = "policy-digest",
+                targetRoutingDigest = "route-digest",
+                generation = generation,
+                applied = applied,
+                runtime = runtime.copy(readiness = readiness.copy(status = DataPlaneStatus.FAILED_BLOCKED))
+            )
+        )
+        assertFalse(
+            VpnServiceManager.isVpnPerAppPolicyConfirmationSatisfied(
+                targetRevision = 9L,
+                targetDigest = "policy-digest",
+                targetRoutingDigest = "route-digest",
+                generation = generation,
+                applied = applied,
+                runtime = runtime.copy(readiness = readiness.copy(coreReady = false))
+            )
+        )
+        assertFalse(
+            VpnServiceManager.isVpnPerAppPolicyConfirmationSatisfied(
+                targetRevision = 9L,
+                targetDigest = "policy-digest",
+                targetRoutingDigest = "route-digest",
+                generation = generation,
+                applied = applied,
+                runtime = runtime.copy(lastError = "Libbox start failed")
+            )
+        )
+        assertFalse(
+            VpnServiceManager.isVpnPerAppPolicyConfirmationSatisfied(
+                targetRevision = 9L,
+                targetDigest = "policy-digest",
+                targetRoutingDigest = "route-digest",
+                generation = generation,
+                applied = applied.copy(serviceInstanceId = "stale-service"),
+                runtime = runtime
+            )
+        )
+    }
 }

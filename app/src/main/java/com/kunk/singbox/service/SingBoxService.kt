@@ -271,6 +271,7 @@ class SingBoxService : VpnService() {
         override fun persistVpnPending(pending: String) {
             VpnTileService.persistVpnPending(pending)
         }
+        override fun pendingAppRouteRequestId(): String = pendingAppRouteRequestId
 
         // 网络管理
         override suspend fun waitForUsablePhysicalNetwork(timeoutMs: Long): Network? {

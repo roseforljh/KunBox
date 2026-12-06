@@ -340,6 +340,37 @@ object VpnServiceManager {
             VpnStateStore.getMode() in setOf(VpnStateStore.CoreMode.VPN, VpnStateStore.CoreMode.ROOT)
 
     @Suppress("LongParameterList", "CyclomaticComplexMethod")
+    internal fun isVpnPerAppPolicyConfirmationSatisfied(
+        targetRevision: Long,
+        targetDigest: String,
+        targetRoutingDigest: String,
+        generation: ConfigRepository.ConfigGenerationResult,
+        applied: VpnStateStore.AppliedPerAppPolicySnapshot,
+        runtime: VpnStateStore.RuntimeStateSnapshot
+    ): Boolean {
+        val readiness = runtime.readiness
+        val sameRuntimeInstance = applied.serviceInstanceId.isNotBlank() &&
+            applied.serviceInstanceId == readiness.serviceInstanceId
+        val readinessHealthy = readiness.status != DataPlaneStatus.FAILED_BLOCKED &&
+            readiness.status != DataPlaneStatus.FAILED_UNPROTECTED &&
+            readiness.coreReady &&
+            readiness.tunEstablished &&
+            !readiness.recoveryActive
+        return runtime.stateOrdinal == ServiceState.RUNNING.ordinal &&
+            !runtime.manuallyStopped &&
+            runtime.lastError.isBlank() &&
+            readinessHealthy &&
+            sameRuntimeInstance &&
+            applied.revision == targetRevision &&
+            applied.digest == targetDigest &&
+            applied.requestId == generation.requestId &&
+            applied.configDigest == generation.configDigest &&
+            applied.appRoutingDigest == targetRoutingDigest &&
+            applied.runtimeGeneration > 0L &&
+            runtime.generation >= applied.runtimeGeneration
+    }
+
+    @Suppress("LongParameterList", "CyclomaticComplexMethod")
     internal fun isRootPerAppPolicyConfirmationSatisfied(
         targetRevision: Long,
         targetDigest: String,
@@ -427,8 +458,8 @@ object VpnServiceManager {
             if (requestGeneration != perAppApplyGeneration.get()) return@withTimeoutOrNull false
             val applied = VpnStateStore.getAppliedPerAppPolicy()
             val runtime = VpnStateStore.getRuntimeStateSnapshot()
-            val rootReady = runtimeMode != VpnStateStore.CoreMode.ROOT ||
-                isRootPerAppPolicyConfirmationSatisfied(
+            val confirmed = when (runtimeMode) {
+                VpnStateStore.CoreMode.ROOT -> isRootPerAppPolicyConfirmationSatisfied(
                     targetRevision = targetRevision,
                     targetDigest = targetDigest,
                     targetRoutingDigest = targetRoutingDigest,
@@ -436,19 +467,17 @@ object VpnServiceManager {
                     applied = applied,
                     runtime = runtime
                 )
-            if (applied.revision == targetRevision &&
-                applied.digest == targetDigest &&
-                applied.requestId == generation.requestId &&
-                applied.configDigest == generation.configDigest &&
-                applied.appRoutingDigest == targetRoutingDigest &&
-                (runtimeMode != VpnStateStore.CoreMode.ROOT ||
-                    (applied.sidecarFileSha256 == generation.rootRoutingSidecarDigest &&
-                        applied.staticPlanSha256 == generation.rootRoutingStaticPlanDigest &&
-                        applied.rootRoutingAppSha256 == generation.rootRoutingAppDigest &&
-                        applied.resolvedPlanSha256.isNotBlank() &&
-                        applied.rootRuntimeSessionId.isNotBlank())) &&
-                rootReady
-            ) {
+                VpnStateStore.CoreMode.VPN -> isVpnPerAppPolicyConfirmationSatisfied(
+                    targetRevision = targetRevision,
+                    targetDigest = targetDigest,
+                    targetRoutingDigest = targetRoutingDigest,
+                    generation = generation,
+                    applied = applied,
+                    runtime = runtime
+                )
+                else -> false
+            }
+            if (confirmed) {
                 break
             }
             if (VpnStateStore.isManuallyStopped()) return@withTimeoutOrNull false

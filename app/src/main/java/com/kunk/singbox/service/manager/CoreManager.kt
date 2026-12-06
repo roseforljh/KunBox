@@ -11,6 +11,7 @@ import com.kunk.singbox.core.SingBoxCore
 import com.kunk.singbox.core.BoxWrapperManager
 import com.kunk.singbox.core.SelectorManager
 import com.kunk.singbox.model.AppSettings
+import com.kunk.singbox.model.PerAppVpnPolicy
 import com.kunk.singbox.repository.SettingsRepository
 import com.kunk.singbox.repository.NodeProtectionStore
 import com.kunk.singbox.service.tun.VpnTunManager
@@ -47,6 +48,22 @@ class CoreManager(
         ): Boolean {
             return !stopping && startToken == currentGeneration
         }
+
+        internal fun shouldReplaceTunForPerAppPolicy(
+            currentSettings: AppSettings?,
+            appliedPolicyDigest: String
+        ): Boolean {
+            if (currentSettings == null) return false
+            return PerAppVpnPolicy.from(currentSettings).digest() != appliedPolicyDigest
+        }
+
+        internal fun resolveStagedMappingConfigContent(
+            pendingRawConfigContent: String?,
+            currentConfigContent: String?
+        ): String {
+            return pendingRawConfigContent?.takeIf(String::isNotBlank)
+                ?: currentConfigContent.orEmpty()
+        }
     }
 
     private val tunManager = VpnTunManager(context, vpnService)
@@ -69,6 +86,12 @@ class CoreManager(
 
     @Volatile var currentConfigContent: String? = null
         private set
+
+    // 启动内核期间尚未写入 currentConfigContent，保留磁盘原始配置供 openTun 激活暂存节点映射
+    @Volatile private var pendingStartRawConfigContent: String? = null
+
+    internal fun currentOrPendingRawConfigContent(): String? =
+        pendingStartRawConfigContent ?: currentConfigContent
 
     // ===== Command Client =====
     var commandClient: CommandClient? = null
@@ -273,7 +296,11 @@ class CoreManager(
     }
 
     @Suppress("LongMethod", "CognitiveComplexMethod")
-    suspend fun startLibbox(configContent: String, startToken: Long): StartResult {
+    suspend fun startLibbox(
+        configContent: String,
+        startToken: Long,
+        rawConfigContent: String = configContent
+    ): StartResult {
         if (!isStartTokenCurrent(startToken)) {
             return StartResult.Cancelled
         }
@@ -308,11 +335,16 @@ class CoreManager(
                     logRepo.addLog("INFO [Startup] [STEP] startLibbox: creating BoxService...")
                     val serviceStartTime = android.os.SystemClock.elapsedRealtime()
 
-                    withContext(Dispatchers.IO) {
-                        val overrideOptions = OverrideOptions().apply {
-                            autoRedirect = false
+                    pendingStartRawConfigContent = rawConfigContent
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val overrideOptions = OverrideOptions().apply {
+                                autoRedirect = false
+                            }
+                            server.startOrReloadService(configContent, overrideOptions)
                         }
-                        server.startOrReloadService(configContent, overrideOptions)
+                    } finally {
+                        pendingStartRawConfigContent = null
                     }
 
                     if (!isStartTokenCurrent(startToken)) {
@@ -476,7 +508,11 @@ class CoreManager(
 
         return synchronized(tunLifecycleLock) {
             var tunTraceStarted = false
-            val replaceExisting = tunRebuildRequested.get() || !reuseExisting
+            val policyChanged = shouldReplaceTunForPerAppPolicy(
+                currentSettings = currentSettings,
+                appliedPolicyDigest = tunManager.appliedPerAppVpnPlan.policyDigest
+            )
+            val replaceExisting = tunRebuildRequested.get() || !reuseExisting || policyChanged
             val previousInterface = vpnInterface
             runCatching {
                 if (!replaceExisting) {
@@ -508,8 +544,14 @@ class CoreManager(
                 )
                     ?: throw IllegalStateException("Failed to establish TUN interface")
 
-                vpnInterface = pfd
                 val fd = pfd.fd
+                val stagedConfigContent = resolveStagedMappingConfigContent(
+                    pendingRawConfigContent = pendingStartRawConfigContent,
+                    currentConfigContent = currentConfigContent
+                )
+                if (!NodeProtectionStore.activateStagedRuntimeMappings(requestId, stagedConfigContent)) {
+                    failOpenedTun(pfd, "Failed to activate candidate runtime node mappings")
+                }
 
                 if (!tunManager.commitConfiguredPerAppVpnPlan(
                         serviceInstanceId,
@@ -520,14 +562,10 @@ class CoreManager(
                         appRoutingDigest
                     )
                 ) {
-                    vpnInterface = previousInterface
-                    runCatching { pfd.close() }
-                    throw IllegalStateException("Failed to commit applied per-app VPN policy")
+                    failOpenedTun(pfd, "Failed to commit applied per-app VPN policy")
                 }
 
-                check(NodeProtectionStore.activateStagedRuntimeMappings(requestId, currentConfigContent.orEmpty())) {
-                    "Failed to activate candidate runtime node mappings"
-                }
+                vpnInterface = pfd
 
                 if (previousInterface != null && previousInterface !== pfd) {
                     runCatching { previousInterface.close() }
@@ -548,6 +586,11 @@ class CoreManager(
                 }
             }
         }
+    }
+
+    private fun failOpenedTun(pfd: ParcelFileDescriptor, message: String): Nothing {
+        runCatching { pfd.close() }
+        throw IllegalStateException(message)
     }
 
     fun closeTunInterface(): Result<Unit> {

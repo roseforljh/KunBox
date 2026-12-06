@@ -93,6 +93,7 @@ class StartupManager(
         ): Boolean
         fun persistVpnState(isRunning: Boolean)
         fun persistVpnPending(pending: String)
+        fun pendingAppRouteRequestId(): String = ""
 
         suspend fun waitForUsablePhysicalNetwork(timeoutMs: Long): Network?
         suspend fun ensureNetworkCallbackReady(timeoutMs: Long)
@@ -116,6 +117,7 @@ class StartupManager(
         val network: Network?,
         val ruleSetReady: Boolean,
         val settings: AppSettings,
+        val rawConfigContent: String,
         val configContent: String
     )
 
@@ -226,7 +228,7 @@ class StartupManager(
             callbacks.restoreUnderlyingNetwork(initResult.network)
 
             stepStart = SystemClock.elapsedRealtime()
-            when (val result = coreManager.startLibbox(configContent, startToken)) {
+            when (val result = coreManager.startLibbox(configContent, startToken, initResult.rawConfigContent)) {
                 is CoreManager.StartResult.Success -> {
                     log(
                         "[STEP] startLibbox: ${SystemClock.elapsedRealtime() - stepStart}ms " +
@@ -300,7 +302,8 @@ class StartupManager(
         val rawConfigContent = configFile.readText()
         MeteredNodeConfigGuard.requireRuntimeConfigAuthorized(
             configContent = rawConfigContent,
-            selectedNodeId = VpnStateStore.getSelectedNodeId()
+            selectedNodeId = VpnStateStore.getSelectedNodeId(),
+            stagedRequestId = callbacks.pendingAppRouteRequestId()
         )
         log(
             "[parallelInit] readConfig: ${SystemClock.elapsedRealtime() - stepStart}ms, size=${rawConfigContent.length}"
@@ -333,6 +336,7 @@ class StartupManager(
             network = network,
             ruleSetReady = ruleSetReady,
             settings = settings,
+            rawConfigContent = rawConfigContent,
             configContent = configContent
         )
     }
