@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.27.1](https://github.com/roseforljh/KunBox/compare/v2.27.0...v2.27.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* 修复运行态修改 VPN 分应用策略失效与假成功问题 ([d2024f0](https://github.com/roseforljh/KunBox/commit/d2024f0519e75fd655e48ca509ffe7216bbf279c))
+* 更新 README 内核架构与同步文档为 RayBox ([37dc6f9](https://github.com/roseforljh/KunBox/commit/37dc6f90ee38882dd24a7bed55127895e95c9d38))
+* 移除 Doze 休眠暂停内核逻辑并清理文件末尾多余空行 ([cf188a9](https://github.com/roseforljh/KunBox/commit/cf188a902879fc1b052cea7adedf64b19417d5d5))
+
 ## [2.27.0](https://github.com/roseforljh/KunBox/compare/v2.26.0...v2.27.0) (2026-11-23)
 
 
