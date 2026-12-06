@@ -4,7 +4,7 @@
 
 [![Kotlin](https://img.shields.io/badge/Kotlin-1.9.0-purple.svg?style=flat&logo=kotlin)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack%20Compose-Material3-4285F4.svg?style=flat&logo=android)](https://developer.android.com/jetpack/compose)
-[![Sing-box](https://img.shields.io/badge/Core-Sing--box-success.svg?style=flat)](https://github.com/SagerNet/sing-box)
+[![RayBox](https://img.shields.io/badge/Core-RayBox-success.svg?style=flat)](https://github.com/roseforljh/RayBox-rx)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-Chat-blue?style=flat&logo=telegram)](https://t.me/+EKxpszVkOBc1MGJl)
 [![Downloads](https://img.shields.io/github/downloads/roseforljh/KunBox/total.svg?style=flat&logo=github)](https://github.com/roseforljh/KunBox/releases)
@@ -69,7 +69,7 @@ Unlike traditional Material Design, we've adopted a deeply customized **True Bla
 - **Adaptive Icons**: Support for Android 13+ themed adaptive icons
 
 ### 🚀 High-Performance Core
-Based on the **Sing-box (libbox)** next-generation universal proxy core written in Golang.
+Powered by **[RayBox](https://github.com/roseforljh/RayBox-rx)**, KunBox's custom Go core based on sing-box with an embedded Xray outbound.
 - **Memory Usage**: 30%+ lower than traditional cores
 - **Startup Speed**: Millisecond-level cold start
 - **Connection Stability**: Excellent connection reuse and keepalive mechanisms
@@ -131,7 +131,7 @@ This project follows best practices of modern Android architecture, adopting MVV
 ```
 KunBox-Android/
 ├── app/src/main/java/com/kunk/singbox/
-│   ├── core/              # libbox JNI wrapper (BoxWrapperManager, SingBoxCore)
+│   ├── core/              # RayBox SDK wrapper (BoxWrapperManager, SingBoxCore)
 │   ├── database/          # Room database (dao/, entity/)
 │   ├── ipc/               # VPN inter-process communication (SingBoxIpcHub, VpnStateStore)
 │   ├── model/             # Data models (SingBoxConfig, RoutingModels, Settings)
@@ -150,9 +150,8 @@ KunBox-Android/
 │   ├── utils/parser/      # Protocol parsers (NodeLinkParser, ClashYamlParser)
 │   └── viewmodel/         # ViewModel layer
 │
-├── .kernel-sync-local/    # Local-only sing-box sync workspace and one-click script
-│   ├── sync-kernel.ps1    # Re-sync the latest official stable upstream, build and replace libbox.aar
-│   └── patches/           # Exact-version minimal KunBox patches
+├── tools/sync_raybox.py   # Verify and install the RayBox Android core
+├── docs/raybox-unification/raybox-android.lock.json  # RayBox release pinned for CI
 │
 └── config/detekt/         # Code quality check configuration
 ```
@@ -166,7 +165,7 @@ KunBox-Android/
 
 #### VPN Data Flow
 ```
-SingBoxService -> CoreManager -> BoxWrapperManager -> libbox.aar
+SingBoxService -> CoreManager -> BoxWrapperManager -> RayBox (raybox.aar)
 ```
 
 ---
@@ -178,7 +177,7 @@ SingBoxService -> CoreManager -> BoxWrapperManager -> libbox.aar
 | **Language** | Kotlin 1.9 | 100% pure Kotlin code, using Coroutines and Flow for async streams |
 | **UI Framework** | Jetpack Compose | Declarative UI, Material 3 design specification |
 | **Architecture** | MVVM | Separation of concerns with ViewModel and Repository |
-| **Core Engine** | Sing-box (Go) | Communicates with Go core library via JNI |
+| **Core Engine** | RayBox (Go) | Custom sing-box-based core with an embedded Xray outbound, accessed via JNI |
 | **Database** | Room | Local data persistence |
 | **KV Storage** | MMKV | High-performance cross-process key-value storage |
 | **Network** | OkHttp 4 | For subscription updates, latency tests, and other network requests |
@@ -194,7 +193,7 @@ SingBoxService -> CoreManager -> BoxWrapperManager -> libbox.aar
 
 - **JDK**: 17 or higher
 - **Android Studio**: Hedgehog (2023.1.1) or higher
-- **Go**: 1.24+ (only needed when compiling libbox core)
+- **Go**: Only needed when building RayBox from source; follow the RayBox toolchain requirements.
 - **NDK**: r29 or higher
 
 ### Clone Project
@@ -231,40 +230,17 @@ Then execute:
 .\gradlew assembleRelease
 ```
 
-### Sync libbox Core (Local-only)
+### RayBox Core
 
-KunBox uses the local workspace `.kernel-sync-local/` for kernel sync. This directory is **not committed to git**. By default, the script resolves the latest official stable `SagerNet/sing-box` tag and skips GitHub prerelease entries plus tags with `alpha`, `beta`, or `rc` suffixes.
+KunBox uses a custom core from [roseforljh/RayBox-rx](https://github.com/roseforljh/RayBox-rx), not the official sing-box/libbox AAR. The maintainer's local RayBox source checkout is `D:\RayBox-rx`; other developers can clone it elsewhere.
 
-Each sync shallow-clones the exact official tag into a controlled temporary directory. Patched sources and build artifacts are never reused from an old upstream worktree. The script removes only its own temporary directory when it exits and keeps the newest 3 `libbox.aar.backup-before-replace.*` files.
+Gradle uses `app/libs/raybox.aar`. When debugging core behavior, look up the commit in `app/libs/raybox-build.json` instead of assuming the local RayBox checkout's HEAD is what the app uses. CI pins its RayBox commit and artifact checksums in [`raybox-android.lock.json`](docs/raybox-unification/raybox-android.lock.json) and installs the verified AAR via [`tools/sync_raybox.py`](tools/sync_raybox.py). The old `.kernel-sync-local/sync-kernel.ps1` is not used for the current core.
 
-Run the one-click script from the repository root:
-
-```powershell
-.\.kernel-sync-local\sync-kernel.ps1
-```
-
-If you need to pin a specific official tag manually, pass it explicitly:
+Verify the installed AAR from the KunBox root:
 
 ```powershell
-.\.kernel-sync-local\sync-kernel.ps1 -Tag v1.13.14
+.\gradlew :app:verifyRayboxCore
 ```
-
-At the time of writing, the latest official stable release is `v1.13.14`; the script still trusts the live official release API by default.
-
-The script performs these stages in order:
-
-1. Check Git, Go, Java 17, Android SDK, Android NDK, `gomobile`, and `gobind`, then resolve the target official tag
-2. Shallow-clone that exact tag into the controlled temporary directory and verify its origin, HEAD tag, and clean state
-3. Build the untouched official AAR as the API and ABI baseline
-4. Apply only `patches/kunbox-<tag>.patch`, then run `go test`, race tests, and `go vet` for the affected VLESS package
-5. Build the patched AAR
-6. Compare the official and patched Java class sets, public APIs, and non-empty JNI entry sets; require the public API to match official sing-box exactly and reject the six removed private recovery methods
-7. Backup and replace `app/libs/libbox.aar`
-8. Run `assembleDebug`, `testDebugUnitTest`, and `detekt`; restore the backup on failure and keep only the newest 3 backups on success
-
-The script removes only `.kernel-sync-local/tmp-sync-kernel-current`, so unrelated local kernel worktrees are never deleted.
-
-The script stops when it cannot resolve a stable tag, the exact-version patch is missing, the fresh official tree becomes dirty, or `git apply --check`, Go tests, AAR method validation, or Gradle validation fails. Fix the reported version coupling and rerun it.
 
 ### Run Tests
 
@@ -379,7 +355,7 @@ A: Minimum support is Android 7.0 (API 24), Android 10+ recommended for best exp
 
 This project stands on the shoulders of giants, special thanks to the following open source projects:
 
-* **[SagerNet/sing-box](https://github.com/SagerNet/sing-box)**: Next-generation universal proxy platform core
+* **[SagerNet/sing-box](https://github.com/SagerNet/sing-box)**: Upstream runtime that RayBox is based on
 * **[MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid)**: Excellent Android proxy client reference
 * **[v2ray/v2ray-core](https://github.com/v2ray/v2ray-core)**: V2Ray team's pioneering contribution to the proxy ecosystem
 * **[Jetpack Compose](https://developer.android.com/jetpack/compose)**: Modern Android UI toolkit
