@@ -76,4 +76,3 @@ object LocaleHelper {
         return setLocale(context, language)
     }
 }
-

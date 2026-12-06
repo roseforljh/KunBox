@@ -7,7 +7,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.PowerManager
 import android.util.Log
-import com.kunk.singbox.core.BoxWrapperManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -90,8 +89,8 @@ class ScreenStateManager(
                     val isIdleMode = pm?.isDeviceIdleMode == true
 
                     if (isIdleMode) {
+                        // RayBox pause() closes idle connections. Keep the VPN running through Doze.
                         Log.i(TAG, "[Doze Enter] Device entering idle mode")
-                        serviceScope.launch { handleDeviceIdle() }
                     } else {
                         Log.i(TAG, "[Doze Exit] Device exiting idle mode")
                         serviceScope.launch { handleDeviceWake() }
@@ -182,18 +181,8 @@ class ScreenStateManager(
         isAppInForeground = false
     }
 
-    private suspend fun handleDeviceIdle() {
-        if (callbacks?.isRunning != true) return
-        Log.i(TAG, "[Doze] Device idle, pausing core")
-        BoxWrapperManager.pause()
-    }
-
-    private suspend fun handleDeviceWake() {
-        if (callbacks?.isRunning != true) return
-
-        Log.i(TAG, "[Doze] Device wake, waking core")
-        BoxWrapperManager.wake()
-        callbacks?.notifyRemoteStateUpdate(true)
+    private fun handleDeviceWake() {
+        callbacks?.takeIf { it.isRunning }?.notifyRemoteStateUpdate(true)
     }
 
     fun cleanup() {

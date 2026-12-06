@@ -30,18 +30,6 @@ object BoxWrapperManager {
         return commandServer != null
     }
 
-    fun pause(): Boolean {
-        val server = commandServer ?: return false
-        return try {
-            server.pause()
-            Log.i(TAG, "pause() success")
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "pause() failed: ${e.message}")
-            false
-        }
-    }
-
     fun wake(): Boolean {
         val server = commandServer ?: return false
         return try {
