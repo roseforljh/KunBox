@@ -1,5 +1,11 @@
 package com.kunk.singbox.service.manager
 
+import com.kunk.singbox.ipc.DataPlaneStatus
+import com.kunk.singbox.ipc.VpnStateStore
+import com.kunk.singbox.model.AppSettings
+import com.kunk.singbox.model.PerAppVpnPolicy
+import com.kunk.singbox.model.VpnAppMode
+import com.kunk.singbox.service.shouldRejectPerAppRuleRestart
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -198,5 +204,106 @@ class CoreManagerLockPolicyTest {
         assertFalse(completion.stopService)
         assertEquals("latest.json", completion.restartConfigPath)
         assertTrue(completion.recoveryIntentLease === latestStartLease)
+    }
+
+    @Test
+    fun stagedMappingConfigPrefersPendingRawConfigBeforeCurrentConfig() {
+        assertEquals(
+            "{\"raw\":true}",
+            CoreManager.resolveStagedMappingConfigContent(
+                pendingRawConfigContent = "{\"raw\":true}",
+                currentConfigContent = "{\"patched\":true}"
+            )
+        )
+        assertEquals(
+            "{\"patched\":true}",
+            CoreManager.resolveStagedMappingConfigContent(
+                pendingRawConfigContent = null,
+                currentConfigContent = "{\"patched\":true}"
+            )
+        )
+        assertEquals(
+            "",
+            CoreManager.resolveStagedMappingConfigContent(
+                pendingRawConfigContent = " ",
+                currentConfigContent = null
+            )
+        )
+    }
+
+    @Test
+    fun perAppPolicyDigestChangeForcesTunReplacement() {
+        val allowlistSettings = AppSettings(
+            vpnAppMode = VpnAppMode.ALLOWLIST,
+            vpnAllowlist = "com.example.alpha"
+        )
+        val allowlistDigest = PerAppVpnPolicy.from(allowlistSettings).digest()
+        val updatedSettings = allowlistSettings.copy(vpnAllowlist = "com.example.alpha\ncom.example.beta")
+
+        assertFalse(CoreManager.shouldReplaceTunForPerAppPolicy(allowlistSettings, allowlistDigest))
+        assertTrue(CoreManager.shouldReplaceTunForPerAppPolicy(updatedSettings, allowlistDigest))
+        assertTrue(CoreManager.shouldReplaceTunForPerAppPolicy(allowlistSettings, ""))
+        assertFalse(CoreManager.shouldReplaceTunForPerAppPolicy(null, allowlistDigest))
+    }
+
+    @Test
+    fun openTunActivatesStagedMappingsBeforeCommittingPerAppPlanAndSwitchingInterface() {
+        val coreSource = File(
+            "src/main/java/com/kunk/singbox/service/manager/CoreManager.kt"
+        ).readText(Charsets.UTF_8)
+        val openTunBody = coreSource
+            .substringAfter("fun openTun(")
+            .substringBefore("fun closeTunInterface()")
+
+        val activateIndex = openTunBody.indexOf(
+            "NodeProtectionStore.activateStagedRuntimeMappings(requestId, stagedConfigContent)"
+        )
+        val commitIndex = openTunBody.indexOf("tunManager.commitConfiguredPerAppVpnPlan(")
+        val assignIndex = openTunBody.indexOf("vpnInterface = pfd")
+        assertTrue(openTunBody.contains("shouldReplaceTunForPerAppPolicy("))
+        assertTrue(openTunBody.contains("resolveStagedMappingConfigContent("))
+        assertTrue(activateIndex >= 0)
+        assertTrue(commitIndex > activateIndex)
+        assertTrue(assignIndex > commitIndex)
+    }
+
+    @Test
+    fun perAppRuleRestartAllowsRecoveryFromFailedBlockedWithValidTun() {
+        assertFalse(
+            shouldRejectPerAppRuleRestart(
+                isRunning = false,
+                isStopping = false,
+                mode = VpnStateStore.CoreMode.VPN,
+                readinessStatus = DataPlaneStatus.FAILED_BLOCKED,
+                hasValidTun = true
+            )
+        )
+        assertTrue(
+            shouldRejectPerAppRuleRestart(
+                isRunning = false,
+                isStopping = false,
+                mode = VpnStateStore.CoreMode.VPN,
+                readinessStatus = DataPlaneStatus.FAILED_BLOCKED,
+                hasValidTun = false
+            )
+        )
+        assertTrue(
+            shouldRejectPerAppRuleRestart(
+                isRunning = true,
+                isStopping = true,
+                mode = VpnStateStore.CoreMode.VPN,
+                readinessStatus = DataPlaneStatus.READY,
+                hasValidTun = true
+            )
+        )
+        assertTrue(
+            shouldRejectPerAppRuleRestart(
+                isRunning = true,
+                isStopping = false,
+                mode = VpnStateStore.CoreMode.ROOT,
+                readinessStatus = DataPlaneStatus.READY,
+                hasValidTun = true
+            )
+        )
     }
 }

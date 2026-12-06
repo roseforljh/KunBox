@@ -272,24 +272,38 @@ internal object MeteredNodeConfigGuard {
         }
     }
 
-    fun requireRuntimeConfigAuthorized(configContent: String, selectedNodeId: String?) {
+    fun requireRuntimeConfigAuthorized(
+        configContent: String,
+        selectedNodeId: String?,
+        stagedRequestId: String = ""
+    ) {
         val protectedNodeIds = NodeProtectionStore.protectedNodeIds()
         if (protectedNodeIds.isEmpty()) return
+        val useStaged = stagedRequestId.isNotBlank()
+        val configMatches = if (useStaged) {
+            NodeProtectionStore.stagedConfigMatches(stagedRequestId, configContent)
+        } else {
+            NodeProtectionStore.runtimeConfigMatches(configContent)
+        }
         requireNoViolations(
             listOfNotNull(
                 "运行配置与节点保护映射不一致，需重新生成配置"
-                    .takeUnless { NodeProtectionStore.runtimeConfigMatches(configContent) }
+                    .takeUnless { configMatches }
             )
         )
 
-        val mappings = NodeProtectionStore.runtimeMappings()
+        val mappings = if (useStaged) {
+            NodeProtectionStore.stagedMappings(stagedRequestId)
+        } else {
+            NodeProtectionStore.runtimeMappings()
+        }
         val effectiveSelectedNodeId = NodeProtectionStore.effectiveSelectedNodeId(selectedNodeId)
         val config = configContent.toConfig()
         val routeOnlyTags = mappings.filterValues { ref ->
             ref.explicitRouteAuthorized &&
                 !NodeProtectionStore.isRuntimeUseAuthorized(ref.nodeId, effectiveSelectedNodeId)
         }.keys
-        requireNoViolations(findExplicitRouteScopeViolations(configContent.toConfig(), routeOnlyTags))
+        requireNoViolations(findExplicitRouteScopeViolations(config, routeOnlyTags))
         val unauthorized = findUnauthorizedRuntimeNodes(
             mappings = mappings,
             protectedNodeIds = protectedNodeIds,

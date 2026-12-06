@@ -100,7 +100,8 @@ internal fun resolveUpdatedRuntimeLastError(
 ): String = explicitError ?: if (state == ServiceState.STARTING) "" else previousError
 
 internal fun VpnStateStore.RuntimeStateSnapshot.persistenceKey(): String =
-    "$stateOrdinal:${readiness.status}:$lastError:$manuallyStopped:$activeLabel"
+    "$stateOrdinal:${readiness.status}:${readiness.coreReady}:${readiness.tunEstablished}:" +
+        "${readiness.recoveryActive}:$lastError:$manuallyStopped:$activeLabel"
 
 @Suppress("TooManyFunctions")
 object SingBoxIpcHub {

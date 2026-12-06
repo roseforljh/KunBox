@@ -7,6 +7,8 @@ import android.net.ConnectivityManager
 import android.os.Process
 import android.util.Log
 import com.kunk.singbox.core.BoxWrapperManager
+import com.kunk.singbox.ipc.DataPlaneStatus
+import com.kunk.singbox.ipc.SingBoxIpcHub
 import com.kunk.singbox.ipc.VpnStateStore
 import com.kunk.singbox.repository.*
 import com.kunk.singbox.repository.LogRepository
@@ -466,21 +468,29 @@ internal fun SingBoxService.onStartCommandRuntime(intent: Intent?, flags: Int, s
             } else {
                 VpnStateStore.CoreMode.VPN
             }
-            val shouldRejectPerAppRuleRestart = manuallyStopped || isPerAppRuleRestart && (
-                !SingBoxService.isRunning ||
-                    isStopping ||
-                    mode != VpnStateStore.CoreMode.VPN
+            val readinessStatus = SingBoxIpcHub.currentReadiness().status
+            val hasValidTun = coreManager.isVpnInterfaceValid()
+            val shouldRejectPerAppRuleRestart = manuallyStopped || (
+                isPerAppRuleRestart && shouldRejectPerAppRuleRestart(
+                    isRunning = SingBoxService.isRunning,
+                    isStopping = isStopping,
+                    mode = mode,
+                    readinessStatus = readinessStatus,
+                    hasValidTun = hasValidTun
+                )
                 )
             if (shouldRejectPerAppRuleRestart) {
                 Log.w(
                     SingBoxService.TAG,
                     "Per-app rule FULL_RESTART rejected: " +
                         "running=${SingBoxService.isRunning}, starting=${SingBoxService.isStarting}, " +
-                        "stopping=$isStopping, manuallyStopped=$manuallyStopped, mode=$mode"
+                        "stopping=$isStopping, manuallyStopped=$manuallyStopped, mode=$mode, " +
+                        "readiness=$readinessStatus, hasValidTun=$hasValidTun"
                 )
                 val shouldStopIdleService = !SingBoxService.isRunning &&
                     !SingBoxService.isStarting &&
-                    !isStopping
+                    !isStopping &&
+                    !hasValidTun
                 if (shouldStopIdleService) {
                     preserveRuntimeStateOnDestroy = true
                     stopSelf(startId)
@@ -553,6 +563,21 @@ internal fun SingBoxService.onStartCommandRuntime(intent: Intent?, flags: Int, s
     // This prevents "VPN mysteriously stops" issue on Android 14+
     // System will restart service with null intent, we handle it gracefully above
     return START_STICKY
+}
+
+internal fun shouldRejectPerAppRuleRestart(
+    isRunning: Boolean,
+    isStopping: Boolean,
+    mode: VpnStateStore.CoreMode,
+    readinessStatus: DataPlaneStatus,
+    hasValidTun: Boolean
+): Boolean {
+    // TUN 重建失败进入 FAILED_BLOCKED 时允许通过后续分应用重启恢复，避免永久卡死
+    val canRestartFromActiveState = isRunning ||
+        (readinessStatus == DataPlaneStatus.FAILED_BLOCKED && hasValidTun)
+    return !canRestartFromActiveState ||
+        isStopping ||
+        mode != VpnStateStore.CoreMode.VPN
 }
 
 internal fun SingBoxService.isValidRecoveryStart(expectedMode: VpnStateStore.CoreMode): Boolean {
