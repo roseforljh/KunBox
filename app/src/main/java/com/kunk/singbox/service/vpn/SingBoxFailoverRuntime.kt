@@ -28,8 +28,6 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 
 internal suspend fun SingBoxService.runAutoFailoverProbeSequence(trigger: String) {
     try {
@@ -282,15 +280,11 @@ internal fun SingBoxService.limitAutoFailoverCandidatesForTrigger(
     return groupCandidates.filter { it.tag in selectedTags }
 }
 
-@Suppress("CognitiveComplexMethod")
 internal suspend fun SingBoxService.measureAutoFailoverCandidateLatencies(
     groupCandidates: List<Outbound>,
     outbounds: List<Outbound>,
     trigger: String
-): Map<String, Int> = coroutineScope {
-    if (SingBoxService.isHealthFastPathTrigger(trigger)) {
-        return@coroutineScope measureFastAutoFailoverCandidateLatencies(groupCandidates, outbounds, trigger)
-    }
+): Map<String, Int> {
     val settings = SettingsRepository.getInstance(this@measureAutoFailoverCandidateLatencies).settings.first()
     val concurrency = SingBoxService.resolveAutoFailoverCandidateConcurrency(
         trigger = trigger,
@@ -301,50 +295,8 @@ internal suspend fun SingBoxService.measureAutoFailoverCandidateLatencies(
         trigger = trigger,
         userTimeoutMs = settings.latencyTestTimeout
     )
-    val semaphore = Semaphore(concurrency)
-    val core = SingBoxCore.getInstance(this@measureAutoFailoverCandidateLatencies)
     val results = ConcurrentHashMap<String, Int>()
-    groupCandidates.map { outbound ->
-        async(Dispatchers.IO) {
-            semaphore.withPermit {
-                val latency = runCatching {
-                    core.testOutboundLatency(
-                        outbound = outbound,
-                        allOutbounds = outbounds,
-                        timeoutOverrideMs = timeoutMs,
-                        trafficKind = if (trigger.isBlank()) {
-                            LatencyProbeTrafficKind.BACKGROUND_PROBE
-                        } else {
-                            LatencyProbeTrafficKind.HEALTH_CHECK
-                        }
-                    )
-                }.getOrDefault(-1L)
-                if (latency > 0L && latency <= Int.MAX_VALUE) {
-                    results[outbound.tag] = latency.toInt()
-                }
-            }
-        }
-    }.awaitAll()
-    results.toMap()
-}
-
-internal suspend fun SingBoxService.measureFastAutoFailoverCandidateLatencies(
-    groupCandidates: List<Outbound>,
-    outbounds: List<Outbound>,
-    trigger: String
-): Map<String, Int> {
-    val settings = SettingsRepository.getInstance(this@measureFastAutoFailoverCandidateLatencies).settings.first()
-    val concurrency = SingBoxService.resolveAutoFailoverCandidateConcurrency(
-        trigger = trigger,
-        userConcurrency = settings.latencyTestConcurrency,
-        candidateCount = groupCandidates.size
-    )
-    val timeoutMs = SingBoxService.resolveAutoFailoverCandidateTimeoutMs(
-        trigger = trigger,
-        userTimeoutMs = settings.latencyTestTimeout
-    )
-    val results = ConcurrentHashMap<String, Int>()
-    SingBoxCore.getInstance(this@measureFastAutoFailoverCandidateLatencies).testOutboundsLatency(
+    SingBoxCore.getInstance(this@measureAutoFailoverCandidateLatencies).testOutboundsLatency(
         outbounds = groupCandidates,
         allOutbounds = outbounds,
         timeoutOverrideMs = timeoutMs,

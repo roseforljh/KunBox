@@ -72,7 +72,7 @@ data class AppSettings(
     @SerializedName("latencyTestMethod") val latencyTestMethod: LatencyTestMethod = LatencyTestMethod.REAL_RTT,
     @SerializedName("latencyTestUrl") val latencyTestUrl: String = DEFAULT_LATENCY_TEST_URL,
     @SerializedName("latencyTestTimeout") val latencyTestTimeout: Int = 5000,
-    @SerializedName("latencyTestConcurrency") val latencyTestConcurrency: Int = 5,
+    @SerializedName("latencyTestConcurrency") val latencyTestConcurrency: Int = DEFAULT_LATENCY_TEST_CONCURRENCY,
 
     @SerializedName("ghProxyMirror") val ghProxyMirror: GhProxyMirror = GhProxyMirror.SAGERNET_ORIGIN,
 
@@ -106,6 +106,7 @@ data class AppSettings(
     companion object {
         const val DEFAULT_LOCAL_DNS = "https://223.5.5.5/dns-query"
         const val DEFAULT_REMOTE_DNS = "https://1.1.1.1/dns-query"
+        const val DEFAULT_LATENCY_TEST_CONCURRENCY = 16
         const val DEFAULT_LATENCY_TEST_URL = "https://www.gstatic.com/generate_204"
         const val DEFAULT_FAKE_IP_RANGE = "198.18.0.0/15,fc00::/18"
         const val LEGACY_LOCAL_DNS = "local"

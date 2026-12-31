@@ -18,6 +18,18 @@ import java.io.File
 class SettingsStoreTest {
 
     @Test
+    fun legacyDefaultLatencyConcurrencyIsRaisedOnce() {
+        fun migrate(version: Int, concurrency: Int) = SettingsStore.migrateSettings(
+            version,
+            AppSettings(latencyTestConcurrency = concurrency)
+        ).latencyTestConcurrency
+
+        assertEquals(AppSettings.DEFAULT_LATENCY_TEST_CONCURRENCY, migrate(13, 5))
+        assertEquals(8, migrate(13, 8))
+        assertEquals(5, migrate(SettingsEntity.CURRENT_VERSION, 5))
+    }
+
+    @Test
     fun testMigrateSettingsMapsLegacyTunModesToTrafficCaptureMode() {
         val vpn = SettingsStore.migrateSettings(
             version = 12,

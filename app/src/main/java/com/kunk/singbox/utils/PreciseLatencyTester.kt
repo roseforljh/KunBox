@@ -1,7 +1,11 @@
 ﻿package com.kunk.singbox.utils
 
 import android.util.Log
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -45,11 +49,36 @@ object PreciseLatencyTester {
         standard: Standard = Standard.RTT,
         warmup: Boolean = true,
         headersOnly: Boolean = false
-    ): LatencyResult = withContext(Dispatchers.IO) {
+    ): LatencyResult = coroutineScope {
         val timingListener = TimingEventListener()
         val client = buildClient(proxyPort, timeoutMs, standard, timingListener)
-
+        // execute() 是阻塞调用，取消测速时要主动断开，否则会等到超时
+        val canceller = launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                timingListener.activeCall?.cancel()
+            }
+        }
         try {
+            withContext(Dispatchers.IO) {
+                runProbe(client, url, standard, warmup, headersOnly, timingListener)
+            }
+        } finally {
+            canceller.cancel()
+        }
+    }
+
+    @Suppress("LongParameterList")
+    private fun runProbe(
+        client: OkHttpClient,
+        url: String,
+        standard: Standard,
+        warmup: Boolean,
+        headersOnly: Boolean,
+        timingListener: TimingEventListener
+    ): LatencyResult {
+        return try {
             val request = buildRequest(url, headersOnly)
 
             if (warmup) {
@@ -58,7 +87,7 @@ object PreciseLatencyTester {
 
             timingListener.reset()
             if (!executeProbeRequest(client, request, url, headersOnly, timingListener)) {
-                return@withContext LatencyResult(-1L)
+                return LatencyResult(-1L)
             }
 
             buildLatencyResult(resolveLatency(timingListener, standard), timingListener)
@@ -115,8 +144,7 @@ object PreciseLatencyTester {
         client.newCall(request).execute().use { response ->
             return when {
                 headersOnly && response.code == 405 -> executeHeadersOnlyFallback(client, url, timingListener)
-                response.code >= 400 -> false
-                else -> true
+                else -> isExpectedResponse(url, response.code)
             }
         }
     }
@@ -128,8 +156,13 @@ object PreciseLatencyTester {
     ): Boolean {
         timingListener.reset()
         client.newCall(buildHeadersOnlyFallbackRequest(url)).execute().use { fallback ->
-            return fallback.code < 400
+            return isExpectedResponse(url, fallback.code)
         }
+    }
+
+    /** generate_204 只会返回 204；其他状态码说明被劫持或跳转，不能算节点可用。 */
+    internal fun isExpectedResponse(url: String, code: Int): Boolean {
+        return if (url.substringBefore('?').endsWith("/generate_204")) code == 204 else code in 200..399
     }
 
     private fun resolveLatency(timingListener: TimingEventListener, standard: Standard): Long {
@@ -207,6 +240,9 @@ object PreciseLatencyTester {
     }
 
     private class TimingEventListener : EventListener() {
+        @Volatile
+        var activeCall: Call? = null
+            private set
         val callStart = AtomicLong(0)
         val callEnd = AtomicLong(0)
         val dnsStart = AtomicLong(0)
@@ -238,6 +274,7 @@ object PreciseLatencyTester {
         private fun now(): Long = System.currentTimeMillis()
 
         override fun callStart(call: Call) {
+            activeCall = call
             callStart.set(now())
         }
 

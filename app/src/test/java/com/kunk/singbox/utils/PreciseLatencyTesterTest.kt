@@ -1,6 +1,10 @@
 package com.kunk.singbox.utils
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,6 +27,38 @@ class PreciseLatencyTesterTest {
 
         assertSame(NetworkClient.client.dispatcher, client.dispatcher)
         assertSame(NetworkClient.client.connectionPool, client.connectionPool)
+    }
+
+    @Test
+    fun hijackedOrRedirectedResponseIsNotTreatedAsUsable() {
+        val url = "https://www.gstatic.com/generate_204"
+
+        assertTrue(PreciseLatencyTester.isExpectedResponse(url, 204))
+        listOf(200, 302, 403, 502).forEach { assertFalse(PreciseLatencyTester.isExpectedResponse(url, it)) }
+        assertTrue(PreciseLatencyTester.isExpectedResponse("https://example.com/", 301))
+        assertFalse(PreciseLatencyTester.isExpectedResponse("https://example.com/", 502))
+    }
+
+    @Test
+    fun cancellingProbeAbortsBlockedRequestImmediately() = runBlocking {
+        ServerSocket(0).use { silentProxy ->
+            val probe = launch(Dispatchers.IO) {
+                PreciseLatencyTester.test(
+                    proxyPort = silentProxy.localPort,
+                    url = "http://www.gstatic.com/generate_204",
+                    timeoutMs = 10_000,
+                    warmup = false
+                )
+            }
+            val connection = withContext(Dispatchers.IO) { silentProxy.accept() }
+            val startedAt = System.nanoTime()
+
+            probe.cancelAndJoin()
+
+            val costMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+            connection.close()
+            assertTrue("cancel took ${costMs}ms", costMs < 2_000)
+        }
     }
 
     @Test

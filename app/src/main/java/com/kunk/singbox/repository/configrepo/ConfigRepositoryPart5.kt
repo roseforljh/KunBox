@@ -317,6 +317,7 @@ internal suspend fun ConfigRepository.testAllNodesLatency(
         return@withContext
     }
 
+    val startedAt = System.currentTimeMillis()
     val results = ConcurrentHashMap<String, SavedNodeLatency>()
     runLatencyBatchAndApply(
         runBatch = {
@@ -325,6 +326,11 @@ internal suspend fun ConfigRepository.testAllNodesLatency(
         applyResults = {
             applyLatencyResults(results)
         }
+    )
+    Log.i(
+        ConfigRepository.TAG,
+        "Latency batch finished: nodes=${results.size}, ok=${results.values.count { it.latencyMs > 0 }}, " +
+            "concurrency=${settings.latencyTestConcurrency}, cost=${System.currentTimeMillis() - startedAt}ms"
     )
 }
 
