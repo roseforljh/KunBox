@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.28.0](https://github.com/roseforljh/KunBox/compare/v2.27.1...v2.28.0) (2026-12-31)
+
+
+### Features
+
+* 优化内核内存上限、网络热路径、DoH 缓存与双进程内存回收 ([084b027](https://github.com/roseforljh/KunBox/commit/084b027aca6596fb799e64104d666767286ac251))
+
+
+### Bug Fixes
+
+* 对齐 Doze 移除后的单测并消除 SettingsRepository 的 LargeClass 告警 ([382969e](https://github.com/roseforljh/KunBox/commit/382969e1a7aa0915ece0b69daabebd573d0d91bc))
+* 将 GitHub Actions 改为实时获取最新 RayBox Android 内核 ([91cadad](https://github.com/roseforljh/KunBox/commit/91cadadb77002481db41d2b7c352c4bd6ec14913))
+* 统一离线测速链路并将默认并发提升至 16 ([7346367](https://github.com/roseforljh/KunBox/commit/73463679720e234e877324d7e5daa482e5a9e4f1))
+* 适配 RayBox 0.0.7 内核校验规则与扁平化 Xray 和 obfs 出站配置 ([00e4750](https://github.com/roseforljh/KunBox/commit/00e47504ec3533af1c1af5858a1f46ea41f5489b))
+
 ## [2.27.1](https://github.com/roseforljh/KunBox/compare/v2.27.0...v2.27.1) (2026-12-06)
 
 
