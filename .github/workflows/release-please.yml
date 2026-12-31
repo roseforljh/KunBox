@@ -77,28 +77,36 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
 
-      - name: Read RayBox lock
+      - name: Resolve latest RayBox release
         id: raybox
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          jq -er '.commit | select(type == "string" and test("^[0-9a-f]{40}$")) | "commit=" + .' \
-            docs/raybox-unification/raybox-android.lock.json >> "$GITHUB_OUTPUT"
+          tag=$(gh api "repos/roseforljh/RayBox-rx/releases?per_page=20" \
+            --jq '[.[] | select(.draft == false and .prerelease == false and ([.assets[].name] | any(. == "android-build.json" or . == "build.json")))][0].tag_name // empty')
+          if [[ -z "$tag" ]]; then
+            echo 'No published RayBox Android release found' >&2
+            exit 1
+          fi
+          echo "Resolved latest RayBox release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch pinned RayBox source
+      - name: Fetch latest RayBox source
         uses: actions/checkout@v4
         with:
           repository: roseforljh/RayBox-rx
-          ref: ${{ steps.raybox.outputs.commit }}
+          ref: refs/tags/${{ steps.raybox.outputs.tag }}
           path: raybox-source
           fetch-depth: 0
 
-      - name: Install verified RayBox release
+      - name: Install latest verified RayBox release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I tools/sync_raybox.py \
             --source "$GITHUB_WORKSPACE/raybox-source" \
-            --release-lock docs/raybox-unification/raybox-android.lock.json \
+            --release-tag "${{ steps.raybox.outputs.tag }}" \
             --project "$GITHUB_WORKSPACE"
 
       - name: Normalize and grant execute permission for gradlew

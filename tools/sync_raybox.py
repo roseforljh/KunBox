@@ -129,38 +129,37 @@ def install_candidate(
             "backup": str(backup)}
 
 
-def install_release(source, project, lock_path):
-    lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
-    commit = lock.get("commit")
-    version = lock.get("version")
-    semantic = isinstance(version, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-    expected_tag = "android-v" + version if semantic else "android-" + commit if isinstance(commit, str) else ""
-    if (lock.get("repository") != "roseforljh/RayBox-rx" or not isinstance(commit, str) or
-            len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit) or
-            lock.get("tag") != expected_tag or lock.get("dirty") is not False):
-        raise ValueError("Release lock must pin a clean, full RayBox commit and matching tag")
-    actual = subprocess.check_output(
-        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
-    ).strip()
-    if actual != commit:
-        raise ValueError("Checked out RayBox source does not match release lock")
+RELEASE_TAG_PATTERN = re.compile(
+    r"^(?:v|android-v)(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$|^android-[0-9a-f]{40}$"
+)
+
+
+def _download_and_install_release(source, project, repository, tag, commit, expected_sha256=None):
     with tempfile.TemporaryDirectory(prefix="kunbox-raybox-release-") as temporary:
         directory = Path(temporary)
         subprocess.run([
-            "gh", "release", "download", lock["tag"], "--repo", lock["repository"], "--dir", str(directory),
-            "--pattern", "build.json"
+            "gh", "release", "download", tag, "--repo", repository, "--dir", str(directory),
+            "--pattern", "android-build.json", "--pattern", "build.json"
         ], check=True)
-        manifest = json.loads((directory / "build.json").read_text(encoding="utf-8-sig"))
+        manifest_path = directory / "build.json"
+        android_manifest = directory / "android-build.json"
+        if android_manifest.exists():
+            android_manifest.replace(manifest_path)
+        elif not manifest_path.exists():
+            raise ValueError("Downloaded release is missing build manifest")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         if manifest.get("commit") != commit or manifest.get("dirty") is not False:
             raise ValueError("Downloaded manifest differs from release lock")
         outputs = {entry["name"]: entry["sha256"] for entry in manifest.get("outputs", [])}
-        if lock.get("sha256") != outputs:
+        if expected_sha256 is not None and expected_sha256 != outputs:
             raise ValueError("Downloaded checksums differ from release lock")
+        if manifest.get("tag") != tag:
+            raise ValueError("Downloaded manifest tag differs from requested release")
         versioned = manifest.get("versionedOutputs") or []
         versioned_names = [entry["name"] for entry in versioned if isinstance(entry, dict) and entry.get("name")]
         download_names = versioned_names or list(outputs)
         command = [
-            "gh", "release", "download", lock["tag"], "--repo", lock["repository"], "--dir", str(directory)
+            "gh", "release", "download", tag, "--repo", repository, "--dir", str(directory)
         ]
         for name in download_names:
             command.extend(["--pattern", name])
@@ -180,6 +179,42 @@ def install_release(source, project, lock_path):
         return install_candidate(source, project, directory=directory, strict_source_digest=False)
 
 
+def install_release(source, project, lock_path):
+    lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    commit = lock.get("commit")
+    version = lock.get("version")
+    semantic = isinstance(version, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    expected_tags = ("v" + version, "android-v" + version) if semantic else (
+        ("android-" + commit,) if isinstance(commit, str) else ()
+    )
+    if (lock.get("repository") != "roseforljh/RayBox-rx" or not isinstance(commit, str) or
+            len(commit) != 40 or any(char not in "0123456789abcdef" for char in commit) or
+            lock.get("tag") not in expected_tags or lock.get("dirty") is not False):
+        raise ValueError("Release lock must pin a clean, full RayBox commit and matching tag")
+    actual = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if actual != commit:
+        raise ValueError("Checked out RayBox source does not match release lock")
+    return _download_and_install_release(
+        source, project, lock["repository"], lock["tag"], commit, expected_sha256=lock.get("sha256")
+    )
+
+
+def install_release_tag(source, project, tag, repository="roseforljh/RayBox-rx"):
+    if not isinstance(tag, str) or RELEASE_TAG_PATTERN.fullmatch(tag) is None:
+        raise ValueError("Release tag must be a valid RayBox release tag")
+    actual = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+    ).strip()
+    tag_commit = subprocess.check_output(
+        ["git", "-C", str(source), "rev-parse", "refs/tags/" + tag + "^{commit}"], text=True
+    ).strip()
+    if actual != tag_commit:
+        raise ValueError("Checked out RayBox source does not match release tag")
+    return _download_and_install_release(source, project, repository, tag, actual)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Trusted local RayBox source checkout")
@@ -187,12 +222,18 @@ if __name__ == "__main__":
     parser.add_argument("--phone-arm64", action="store_true", help="Local dirty arm64 phone build only")
     parser.add_argument("--directory", type=Path, help="Verified local artifact directory")
     parser.add_argument("--release-lock", type=Path, help="Fetch and install an immutable clean release lock")
+    parser.add_argument("--release-tag", help="Fetch and install a published clean release by tag")
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
-    if args.release_lock:
+    if args.release_lock and args.release_tag:
+        parser.error("--release-lock and --release-tag cannot be combined")
+    if args.release_lock or args.release_tag:
         if args.allow_dirty or args.phone_arm64 or args.directory:
-            parser.error("--release-lock cannot be combined with local candidate options")
-        result = install_release(args.source.resolve(), args.project.resolve(), args.release_lock.resolve())
+            parser.error("Release options cannot be combined with local candidate options")
+        if args.release_lock:
+            result = install_release(args.source.resolve(), args.project.resolve(), args.release_lock.resolve())
+        else:
+            result = install_release_tag(args.source.resolve(), args.project.resolve(), args.release_tag)
     else:
         result = install_candidate(
             args.source.resolve(), args.project.resolve(), args.allow_dirty,
