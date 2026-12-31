@@ -1,7 +1,6 @@
 package com.kunk.singbox.repository.config
 
 import com.google.gson.Gson
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.kunk.singbox.model.Outbound
 import com.kunk.singbox.model.TransportConfig
@@ -109,7 +108,7 @@ internal object RayBoxOutboundConverter {
             "节点 ${node.tag}: Xray sockopt 不受支持"
         }
         rejectRx(stream, node.tag)
-        return node
+        return flattenVnext(node, inner)
     }
 
     private fun settings(node: Outbound): JsonObject {
@@ -133,15 +132,22 @@ internal object RayBoxOutboundConverter {
                 require(node.alterId == null || node.alterId == 0) { "节点 ${node.tag}: Xray 不支持 VMess alterId" }
             }
         }
-        val server = JsonObject().apply {
+        return user.apply {
             addProperty("address", node.server)
             addProperty("port", node.serverPort)
-            if (node.type == "trojan") addProperty("password", node.password)
-            else add("users", JsonArray().apply { add(user) })
         }
-        return JsonObject().apply {
-            add(if (node.type == "trojan") "servers" else "vnext", JsonArray().apply { add(server) })
+    }
+
+    /** RayBox 0.0.7 起不再接受 vnext 嵌套；扁平写法新旧内核都支持。 */
+    private fun flattenVnext(node: Outbound, inner: JsonObject): Outbound {
+        val server = (inner.get("settings") as? JsonObject)?.getAsJsonArray("vnext")
+            ?.singleOrNull()?.asJsonObject ?: return node
+        val user = server.getAsJsonArray("users")?.singleOrNull()?.asJsonObject ?: return node
+        val settings = user.deepCopy().apply {
+            add("address", server.get("address"))
+            add("port", server.get("port"))
         }
+        return node.copy(xrayOutbound = inner.deepCopy().apply { add("settings", settings) })
     }
 
     @Suppress("CyclomaticComplexMethod", "CognitiveComplexMethod", "NestedBlockDepth")

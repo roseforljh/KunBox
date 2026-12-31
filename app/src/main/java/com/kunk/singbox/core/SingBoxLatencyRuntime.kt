@@ -12,11 +12,12 @@ import com.kunk.singbox.repository.*
 import com.kunk.singbox.repository.config.OutboundFixer
 import io.raybox.raybox.*
 import io.raybox.raybox.Raybox as Libbox
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -27,6 +28,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import com.kunk.singbox.utils.PreciseLatencyTester
 import java.util.UUID
+
+private const val LATENCY_BATCH_SIZE = 200
 
 /** 非 WireGuard 走 OutboundFixer；WireGuard 保留逻辑 outbound 供路由 tag / endpoint 转换。 */
 internal fun SingBoxCore.prepareLatencyProbeTarget(outbound: Outbound): Outbound? {
@@ -76,172 +79,108 @@ internal fun SingBoxCore.stripLatencyRuntimeMetadata(outbound: Outbound): Outbou
     return outbound.copy(tls = tls.copy(ech = ech.copy(dnsServer = null)))
 }
 
-@Suppress("LongParameterList")
-internal suspend fun SingBoxCore.testOutboundsLatencyOfflineWithTemporaryService(
-    outbounds: List<Outbound>,
-    targetUrl: String,
-    timeoutMs: Int,
-    settings: AppSettings,
-    dnsConfig: DnsConfig? = null,
-    dependencySourceOutbounds: List<Outbound> = outbounds,
-    portReadyTimeoutMs: Long = SingBoxCore.DEFAULT_PORT_READY_TIMEOUT_MS,
-    trafficKind: LatencyProbeTrafficKind,
-    onResult: (tag: String, latency: Long) -> Unit
-) = withContext(Dispatchers.IO) {
-
-    val batchSize = 50
-
-    outbounds.chunked(batchSize).forEach { batch ->
-
-        testOutboundsLatencyBatchInternal(
-            batch,
-            targetUrl,
-            timeoutMs,
-            settings,
-            dnsConfig,
-            dependencySourceOutbounds,
-            portReadyTimeoutMs,
-            trafficKind,
-            onResult
-        )
-    }
-}
-
-@Suppress("LongParameterList")
-private suspend fun SingBoxCore.testOutboundsLatencyBatchInternal(
-    batchOutbounds: List<Outbound>,
-    targetUrl: String,
-    timeoutMs: Int,
-    settings: AppSettings,
-    dnsConfig: DnsConfig? = null,
-    dependencySourceOutbounds: List<Outbound> = batchOutbounds,
-    portReadyTimeoutMs: Long = SingBoxCore.DEFAULT_PORT_READY_TIMEOUT_MS,
-    trafficKind: LatencyProbeTrafficKind,
-    onResult: (tag: String, latency: Long) -> Unit
-) {
-    if (batchOutbounds.isEmpty()) return
-
-    val prepared = prepareLatencyBatchTargets(batchOutbounds, dependencySourceOutbounds, onResult)
-        ?: return
-    val ports = allocateLatencyBatchPorts(prepared.targets.size, batchOutbounds, onResult)
-        ?: return
-
-    val portToTagMap = ports.zip(prepared.targets.map { it.tag }).toMap()
-    val config = buildBatchTestConfig(
-        prepared.targets,
-        ports,
-        settings,
-        dnsConfig,
-        prepared.dependencySources
-    )
-    if (config == null) {
-        batchOutbounds.forEach { onResult(it.tag, -1L) }
-        return
-    }
-    libboxMutex.withLock {
-        runLatencyBatchService(
-            config = config,
-            ports = ports,
-            portToTagMap = portToTagMap,
-            targetUrl = targetUrl,
-            timeoutMs = timeoutMs,
-            settings = settings,
-            portReadyTimeoutMs = portReadyTimeoutMs,
-            batchOutbounds = batchOutbounds,
-            trafficKind = trafficKind,
-            onResult = onResult
-        )
-    }
-}
-
-internal data class LatencyBatchPrepared(
-    val targets: List<Outbound>,
-    val dependencySources: List<Outbound>
+/** 单次测速任务里所有批次共用的参数。 */
+internal class LatencyBatchRequest(
+    val targetUrl: String,
+    val settings: AppSettings,
+    val dnsConfig: DnsConfig?,
+    val portReadyTimeoutMs: Long,
+    val trafficKind: LatencyProbeTrafficKind,
+    val onResult: (tag: String, latency: Long) -> Unit
 )
 
-private fun SingBoxCore.prepareLatencyBatchTargets(
-    batchOutbounds: List<Outbound>,
-    dependencySourceOutbounds: List<Outbound>,
-    onResult: (tag: String, latency: Long) -> Unit
-): LatencyBatchPrepared? {
-    val fixedOutbounds = batchOutbounds.mapNotNull { outbound ->
-        val fixed = prepareLatencyProbeTarget(outbound)
-        if (fixed == null) {
-            onResult(outbound.tag, -1L)
-        }
-        fixed
-    }
-    if (fixedOutbounds.isEmpty()) return null
-    val fixedDependencySourceOutbounds = dependencySourceOutbounds.mapNotNull {
-        prepareLatencyProbeTarget(it)
-    }
-    return LatencyBatchPrepared(fixedOutbounds, fixedDependencySourceOutbounds)
-}
-
-private fun SingBoxCore.allocateLatencyBatchPorts(
-    count: Int,
-    batchOutbounds: List<Outbound>,
-    onResult: (tag: String, latency: Long) -> Unit
-): List<Int>? {
-    return try {
-        allocateMultipleLocalPorts(count)
-    } catch (e: Exception) {
-        Log.e(SingBoxCore.TAG, "Failed to allocate ports for batch test", e)
-        batchOutbounds.forEach { onResult(it.tag, -1L) }
-        null
-    }
-}
-
-@Suppress("LongParameterList")
-private suspend fun SingBoxCore.runLatencyBatchService(
-    config: SingBoxConfig,
-    ports: List<Int>,
-    portToTagMap: Map<Int, String>,
-    targetUrl: String,
-    timeoutMs: Int,
-    settings: AppSettings,
-    portReadyTimeoutMs: Long,
-    batchOutbounds: List<Outbound>,
-    trafficKind: LatencyProbeTrafficKind,
-    onResult: (tag: String, latency: Long) -> Unit
+/**
+ * 整批执行；[run] 返回 false 表示整批没能启动，此时二分重试，
+ * 只把真正有问题的元素交给 [onFailed]，避免一个坏节点拖垮整批。
+ */
+internal suspend fun <T> runBatchIsolatingFailures(
+    items: List<T>,
+    run: suspend (List<T>) -> Boolean,
+    onFailed: (T) -> Unit
 ) {
-    val configJson = gson.toJson(stripLatencyRuntimeMetadata(config))
-    val batchTestDbPath = config.experimental?.cacheFile?.path
+    if (items.isEmpty() || run(items)) return
+    if (items.size == 1) {
+        onFailed(items.single())
+        return
+    }
+    val half = items.size / 2
+    runBatchIsolatingFailures(items.take(half), run, onFailed)
+    runBatchIsolatingFailures(items.drop(half), run, onFailed)
+}
+
+/** 每批只启动一次临时内核，批内按并发上限同时探测。 */
+internal suspend fun SingBoxCore.runLatencyBatches(
+    outbounds: List<Outbound>,
+    dependencySourceOutbounds: List<Outbound>,
+    request: LatencyBatchRequest
+) = withContext(Dispatchers.IO) {
+    outbounds.chunked(LATENCY_BATCH_SIZE).forEach { batch ->
+        val targets = batch.mapNotNull { outbound ->
+            prepareLatencyProbeTarget(outbound).also { prepared ->
+                if (prepared == null) request.onResult(outbound.tag, -1L)
+            }
+        }
+        // 只有存在前置代理的节点才需要依赖出站
+        val dependencies = if (targets.any { !it.detour.isNullOrBlank() }) {
+            dependencySourceOutbounds.mapNotNull { prepareLatencyProbeTarget(it) }
+        } else {
+            emptyList()
+        }
+        runBatchIsolatingFailures(
+            items = targets,
+            run = { part -> libboxMutex.withLock { runLatencyBatchService(part, dependencies, request) } },
+            onFailed = { request.onResult(it.tag, -1L) }
+        )
+    }
+}
+
+/** @return 临时内核没能启动时返回 false，此时不会产生任何测速结果。 */
+private suspend fun SingBoxCore.runLatencyBatchService(
+    targets: List<Outbound>,
+    dependencies: List<Outbound>,
+    request: LatencyBatchRequest
+): Boolean {
     var commandServer: CommandServer? = null
     var trafficRecorder: TemporaryProbeTrafficRecorder? = null
+    var cachePath: String? = null
+    var started = false
     try {
+        val ports = allocateMultipleLocalPorts(targets.size)
+        val config = buildBatchTestConfig(targets, ports, request.settings, request.dnsConfig, dependencies)
+            ?: return false
+        cachePath = config.experimental?.cacheFile?.path
         SingBoxCore.ensureLibboxSetup(context)
-        val platformInterface = TestPlatformInterface(context)
-        val serverHandler = TestCommandServerHandler()
-        commandServer = Libbox.newCommandServer(serverHandler, platformInterface)
+        commandServer = Libbox.newCommandServer(TestCommandServerHandler(), TestPlatformInterface(context))
         commandServer.start()
-        val overrideOptions = OverrideOptions().apply {
-            autoRedirect = false
+        commandServer.startOrReloadService(
+            gson.toJson(stripLatencyRuntimeMetadata(config)),
+            OverrideOptions().apply { autoRedirect = false }
+        )
+        started = true
+        trafficRecorder = TemporaryProbeTrafficRecorder(context, request.trafficKind).also { it.start() }
+        if (waitForPortsReady(ports, request.portReadyTimeoutMs)) {
+            runPreciseLatencyTests(ports.zip(targets.map { it.tag }), request)
+        } else {
+            targets.forEach { request.onResult(it.tag, -1L) }
         }
-        commandServer.startOrReloadService(configJson, overrideOptions)
-        trafficRecorder = TemporaryProbeTrafficRecorder(context, trafficKind).also { it.start() }
-        val portsReady = waitForPortsReady(ports, portReadyTimeoutMs)
-        if (!portsReady) {
-            Log.e(SingBoxCore.TAG, "Batch test: ports not ready")
-            batchOutbounds.forEach { onResult(it.tag, -1L) }
-            return
-        }
-        runPreciseLatencyTests(portToTagMap, targetUrl, timeoutMs, settings, onResult)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
-        Log.e(SingBoxCore.TAG, "Batch test failed", e)
-        batchOutbounds.forEach { onResult(it.tag, -1L) }
+        Log.w(SingBoxCore.TAG, "Latency batch failed: size=${targets.size}, started=$started", e)
+        if (started) targets.forEach { request.onResult(it.tag, -1L) }
     } finally {
-        trafficRecorder?.stopAndRecord()
-        runCatching { commandServer?.closeService() }
-        runCatching { commandServer?.close() }
-        batchTestDbPath?.let { path ->
-            runCatching { File(path).delete() }
-            runCatching { File("$path-shm").delete() }
-            runCatching { File("$path-wal").delete() }
+        // 取消测速时也必须关掉临时内核，否则端口和命令通道会泄漏
+        withContext(NonCancellable) {
+            runCatching { trafficRecorder?.stopAndRecord() }
+            runCatching { commandServer?.closeService() }
+            runCatching { commandServer?.close() }
+            cachePath?.let { path ->
+                listOf(path, "$path-shm", "$path-wal").forEach { runCatching { File(it).delete() } }
+            }
         }
     }
+    return started
 }
-
 private fun SingBoxCore.buildBatchTestConfig(
     batchOutbounds: List<Outbound>,
     ports: List<Int>,
@@ -278,7 +217,7 @@ private fun SingBoxCore.buildBatchTestConfig(
     val batchTestDbPath = File(tempDir, "batch_test_${UUID.randomUUID()}.db").absolutePath
 
     return SingBoxConfig(
-        log = com.kunk.singbox.model.LogConfig(level = "debug", timestamp = true),
+        log = com.kunk.singbox.model.LogConfig(level = "warn", timestamp = true),
         dns = latencyDnsConfig,
         inbounds = inbounds,
         outbounds = probeParts.outbounds,
@@ -352,38 +291,30 @@ private fun SingBoxCore.isLocalPortReady(port: Int): Boolean {
 }
 
 private suspend fun SingBoxCore.runPreciseLatencyTests(
-    portToTagMap: Map<Int, String>,
-    targetUrl: String,
-    timeoutMs: Int,
-    settings: AppSettings,
-    onResult: (tag: String, latency: Long) -> Unit
+    portsWithTags: List<Pair<Int, String>>,
+    request: LatencyBatchRequest
 ) {
-    val semaphore = Semaphore(settings.latencyTestConcurrency)
-    val standard = latencyStandardForMethod(settings.latencyTestMethod)
+    val semaphore = Semaphore(request.settings.latencyTestConcurrency)
+    val standard = latencyStandardForMethod(request.settings.latencyTestMethod)
+    val timeoutMs = request.settings.latencyTestTimeout
     coroutineScope {
-        val jobs = portToTagMap.map { (port, originalTag) ->
-            async {
+        portsWithTags.forEach { (port, tag) ->
+            launch {
                 semaphore.withPermit {
                     val result = PreciseLatencyTester.test(
                         proxyPort = port,
-                        url = targetUrl,
+                        url = request.targetUrl,
                         timeoutMs = timeoutMs,
                         standard = standard,
                         warmup = false
                     )
-                    val latency = if (result.isSuccess && result.latencyMs <= timeoutMs) {
-                        result.latencyMs
-                    } else {
-                        -1L
-                    }
-                    onResult(originalTag, latency)
+                    val succeeded = result.isSuccess && result.latencyMs <= timeoutMs
+                    request.onResult(tag, if (succeeded) result.latencyMs else -1L)
                 }
             }
         }
-        jobs.awaitAll()
     }
 }
-
 private fun SingBoxCore.allocateMultipleLocalPorts(count: Int): List<Int> {
     val ports = mutableListOf<Int>()
     val sockets = mutableListOf<ServerSocket>()

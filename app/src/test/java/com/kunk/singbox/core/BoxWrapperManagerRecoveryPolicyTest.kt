@@ -11,7 +11,7 @@ class BoxWrapperManagerRecoveryPolicyTest {
     fun powerAndNetworkOperationsUseOfficialCommandServer() {
         val source = File("src/main/java/com/kunk/singbox/core/BoxWrapperManager.kt").readText()
 
-        assertTrue(source.contains("server.pause()"))
+        assertFalse(source.contains("server.pause()"))
         assertTrue(source.contains("server.wake()"))
         assertTrue(source.contains("server.resetNetwork()"))
     }

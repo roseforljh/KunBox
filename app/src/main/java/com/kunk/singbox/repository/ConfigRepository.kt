@@ -213,10 +213,17 @@ class ConfigRepository(internal val context: Context) {
 
     val activeNodeId: StateFlow<String?> = _activeNodeId.asStateFlow()
 
-    internal val maxConfigCacheSize = 10
+    internal val isMainProcess: Boolean by lazy {
+        (context.applicationContext as? SingBoxApplication)?.isMainProcess() == true
+    }
+
+    // 主进程保留最近 4 份配置缓存，后台/VPN 进程仅保留 2 份以降低常驻堆内存。
+    internal val maxConfigCacheSize: Int by lazy {
+        if (isMainProcess) 4 else 2
+    }
 
     internal val configCache: MutableMap<String, SingBoxConfig> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, SingBoxConfig>(maxConfigCacheSize, 0.75f, true) {
+        object : LinkedHashMap<String, SingBoxConfig>(4, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SingBoxConfig>?): Boolean {
                 return size > maxConfigCacheSize
             }
@@ -288,10 +295,6 @@ class ConfigRepository(internal val context: Context) {
     internal val profilesFileJson: File
         get() = File(context.filesDir, "profiles.json")
 
-    internal val isMainProcess: Boolean by lazy {
-        (context.applicationContext as? SingBoxApplication)?.isMainProcess() == true
-    }
-
     internal val clashYamlParser = com.kunk.singbox.utils.parser.ClashYamlParser()
 
     init {
@@ -316,6 +319,10 @@ class ConfigRepository(internal val context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: ConfigRepository(context.applicationContext).also { instance = it }
             }
+        }
+
+        fun trimMemoryIfInitialized(keepActiveOnly: Boolean = true) {
+            instance?.trimMemory(keepActiveOnly)
         }
     }
 }

@@ -217,6 +217,24 @@ class OutboundFixerTest {
     }
 
     @Test
+    fun testBuildForRuntimeConvertsClashObfsPluginToKernelFormat() {
+        val yaml = """
+            proxies:
+              - {name: obfs, server: ss.example.com, port: 8388, type: ss, cipher: aes-128-gcm, password: secret,
+                 plugin: obfs, plugin-opts: {mode: tls, host: edge.example.com}}
+        """.trimIndent()
+        val outbound = requireNotNull(
+            com.kunk.singbox.utils.parser.ClashYamlParser().parse(yaml)?.outbounds?.single()
+        )
+
+        val runtime = OutboundFixer.buildForRuntimeWithDialConfigForTest(outbound)
+
+        assertEquals("obfs-local", runtime?.plugin)
+        assertEquals("obfs=tls;obfs-host=edge.example.com", runtime?.pluginOpts)
+        assertEquals(runtime, runtime?.let { OutboundFixer.buildForRuntimeWithDialConfigForTest(it) })
+    }
+
+    @Test
     fun testBuildForRuntimeEnablesUdpFragmentForShadowsocks2022() {
         val outbound = Outbound(
             type = "shadowsocks",

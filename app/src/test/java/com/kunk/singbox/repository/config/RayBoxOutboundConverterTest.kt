@@ -45,8 +45,29 @@ class RayBoxOutboundConverterTest {
         val encrypted = ordinary.copy(encryption = "example", transport = TransportConfig(type = "ws", path = "/ws"))
         val result = RayBoxOutboundConverter.convert(encrypted).xrayOutbound
         assertEquals("ws", result?.getAsJsonObject("streamSettings")?.get("network")?.asString)
-        assertEquals("example", result?.getAsJsonObject("settings")?.getAsJsonArray("vnext")?.get(0)
-            ?.asJsonObject?.getAsJsonArray("users")?.get(0)?.asJsonObject?.get("encryption")?.asString)
+        assertEquals("example", result?.getAsJsonObject("settings")?.get("encryption")?.asString)
+    }
+
+    @Test
+    fun emitsFlatSettingsAndFlattensImportedVnext() {
+        listOf("vless", "vmess", "trojan").forEach { type ->
+            val inner = requireNotNull(RayBoxOutboundConverter.convert(node(type)).xrayOutbound)
+            val settings = inner.getAsJsonObject("settings")
+            assertEquals("example.com", settings.get("address").asString)
+            assertEquals(443, settings.get("port").asInt)
+            assertFalse(settings.has("vnext") || settings.has("servers"))
+        }
+        val nested = JsonParser.parseString(
+            """{"protocol":"vless","settings":{"vnext":[{"address":"a.example","port":8443,
+                "users":[{"id":"uuid","encryption":"none","flow":"xtls-rprx-vision"}]}]}}"""
+        ).asJsonObject
+        val converted = RayBoxOutboundConverter.convert(Outbound(type = "xray", tag = "raw", xrayOutbound = nested))
+        assertEquals(
+            JsonParser.parseString(
+                """{"address":"a.example","port":8443,"id":"uuid","encryption":"none","flow":"xtls-rprx-vision"}"""
+            ),
+            converted.xrayOutbound?.get("settings")
+        )
     }
 
     @Test

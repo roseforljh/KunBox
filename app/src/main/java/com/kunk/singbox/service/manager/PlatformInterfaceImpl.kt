@@ -33,6 +33,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 class PlatformInterfaceImpl(
@@ -69,6 +70,7 @@ class PlatformInterfaceImpl(
         private const val IP_PROTOCOL_UDP = 17
         private val PROC_FS_WHITESPACE = Regex("\\s+")
         internal const val UID_PACKAGE_CACHE_TTL_MS = 5 * 60 * 1000L
+        internal const val MAX_UID_PACKAGE_LIST_CACHE_SIZE = 512
         internal const val UNKNOWN_CONNECTION_OWNER_UID = -1
 
         internal fun ensureSocketProtected(protected: Boolean, fd: Int) {
@@ -184,11 +186,24 @@ class PlatformInterfaceImpl(
             return (address.length == 8 || address.length == 32) && address.all { it == '0' }
         }
 
+        private fun matchesProcFsSourceEndpoint(line: String, sourceEndpoint: String): Boolean {
+            // /proc/net/* 格式固定为 "<sl>: <local_address> <rem_address> ..."，直接定位第二列做零分配比对。
+            val colonIdx = line.indexOf(':')
+            if (colonIdx < 0) return false
+            var localStart = colonIdx + 1
+            while (localStart < line.length && line[localStart] <= ' ') localStart++
+            val afterLocal = localStart + sourceEndpoint.length
+            return afterLocal <= line.length &&
+                line.regionMatches(localStart, sourceEndpoint, 0, sourceEndpoint.length, ignoreCase = true) &&
+                (afterLocal == line.length || line[afterLocal] <= ' ')
+        }
+
         private fun parseProcFsOwnerCandidate(
             line: String,
             sourceEndpoint: String,
             destinationEndpoint: String
         ): ProcFsOwnerCandidate? {
+            if (!matchesProcFsSourceEndpoint(line, sourceEndpoint)) return null
             val parts = line.trim().split(PROC_FS_WHITESPACE)
             val localEndpoint = parts.getOrNull(PROC_FS_LOCAL_ENDPOINT_INDEX) ?: return null
             if (!localEndpoint.equals(sourceEndpoint, ignoreCase = true)) return null
@@ -347,11 +362,23 @@ class PlatformInterfaceImpl(
     @Volatile private var currentInterfaceListener: InterfaceUpdateListener? = null
     private var defaultInterfaceName = ""
 
+    private data class UidPackagesCacheEntry(
+        val packageNames: List<String>,
+        val cachedAtMs: Long
+    )
+
     // ProcFS readability cache (avoid repeated /proc reads)
     private val lastProcFsCheckAtMs = AtomicLong(0L)
     private val lastOwnerTraceAtMs = AtomicLong(0L)
     @Volatile private var cachedProcFsReadable: Boolean? = null
     private val procFsCheckIntervalMs: Long = 5 * 60_000L
+    // 缓存 uid 对应的完整包名列表，避免每条新连接重复触发 PackageManager Binder IPC。
+    private val uidPackagesCache = ConcurrentHashMap<Int, UidPackagesCacheEntry>()
+    private val cachedTelegramUid: Int? by lazy {
+        runCatching {
+            context.packageManager.getApplicationInfo("org.telegram.messenger", 0).uid
+        }.getOrNull()
+    }
 
     override fun localDNSTransport(): io.raybox.raybox.LocalDNSTransport {
         return com.kunk.singbox.core.LocalResolverImpl
@@ -474,19 +501,32 @@ class PlatformInterfaceImpl(
 
         fun toConnectionOwner(uid: Int): ConnectionOwner {
             if (uid <= 0) return unknownConnectionOwner()
-            val cachedPackageName = callbacks.getUidFromCache(uid)
-            val packageNames = PlatformInterfaceImpl.resolvePackageNames(uid, cachedPackageName) {
-                context.packageManager.getPackagesForUid(uid)?.toList()
-                    ?: listOfNotNull(context.packageManager.getNameForUid(uid))
+            val nowMs = SystemClock.elapsedRealtime()
+            val cachedEntry = uidPackagesCache[uid]?.takeIf {
+                isUidPackageCacheFresh(it.cachedAtMs, nowMs)
+            }
+            val packageNames = if (cachedEntry != null) {
+                cachedEntry.packageNames
+            } else {
+                val cachedPackageName = callbacks.getUidFromCache(uid)
+                val resolved = PlatformInterfaceImpl.resolvePackageNames(uid, cachedPackageName) {
+                    context.packageManager.getPackagesForUid(uid)?.toList()
+                        ?: listOfNotNull(context.packageManager.getNameForUid(uid))
+                }
+                if (resolved.isNotEmpty()) {
+                    if (uidPackagesCache.size >= MAX_UID_PACKAGE_LIST_CACHE_SIZE) {
+                        uidPackagesCache.clear()
+                    }
+                    uidPackagesCache[uid] = UidPackagesCacheEntry(resolved, nowMs)
+                    val primary = resolved.first()
+                    if (primary != cachedPackageName) {
+                        callbacks.cacheUidToPackage(uid, primary)
+                    }
+                }
+                resolved
             }
             val primaryPackageName = packageNames.firstOrNull().orEmpty()
-            if (primaryPackageName.isNotBlank() && primaryPackageName != cachedPackageName) {
-                callbacks.cacheUidToPackage(uid, primaryPackageName)
-            }
-            val telegramUid = runCatching {
-                context.packageManager.getApplicationInfo("org.telegram.messenger", 0).uid
-            }.getOrNull()
-            if (uid == telegramUid || "org.telegram.messenger" in packageNames) {
+            if (uid == cachedTelegramUid || "org.telegram.messenger" in packageNames) {
                 Log.i(
                     TAG,
                     "[APP_ROUTE_TRACE] owner_resolved uid=$uid packages=${packageNames.joinToString("|")}"

@@ -9,6 +9,7 @@ import com.kunk.singbox.model.Outbound
 import com.kunk.singbox.model.RoutingMode
 import com.kunk.singbox.model.WireGuardPeer
 import com.kunk.singbox.repository.*
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -17,6 +18,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SingBoxCoreLatencyPathTest {
+
+    @Test
+    fun healthyLatencyBatchStartsServiceOnlyOnce() = runBlocking {
+        val batches = mutableListOf<List<Int>>()
+
+        runBatchIsolatingFailures((1..141).toList(), { batches += it; true }, { error("unexpected failure: $it") })
+
+        assertEquals(1, batches.size)
+        assertEquals(141, batches.single().size)
+    }
+
+    @Test
+    fun brokenNodesDoNotFailTheRestOfLatencyBatch() = runBlocking {
+        val broken = setOf(3, 77)
+        val tested = mutableListOf<Int>()
+        val failed = mutableListOf<Int>()
+
+        runBatchIsolatingFailures(
+            items = (1..141).toList(),
+            run = { part -> part.none { it in broken }.also { ok -> if (ok) tested += part } },
+            onFailed = { failed += it }
+        )
+
+        assertEquals(broken.toList(), failed)
+        assertEquals((1..141).filterNot { it in broken }, tested)
+    }
 
     @Test
     fun testLatencyDnsConfigUsesConfiguredLocalDns() {
@@ -214,5 +241,21 @@ class SingBoxCoreLatencyPathTest {
         )
         assertTrue(ipcProtected)
         assertEquals(77, ipcFd)
+    }
+
+    @Test
+    fun resolveKernelMemoryLimitBoundsLowRamAndStandardDevices() {
+        assertEquals(
+            SingBoxCore.LOW_RAM_KERNEL_MEMORY_LIMIT_BYTES,
+            SingBoxCore.resolveKernelMemoryLimitBytes(isLowRamDevice = true, memoryClassMb = 512)
+        )
+        assertEquals(
+            SingBoxCore.LOW_RAM_KERNEL_MEMORY_LIMIT_BYTES,
+            SingBoxCore.resolveKernelMemoryLimitBytes(isLowRamDevice = false, memoryClassMb = 128)
+        )
+        assertEquals(
+            SingBoxCore.DEFAULT_KERNEL_MEMORY_LIMIT_BYTES,
+            SingBoxCore.resolveKernelMemoryLimitBytes(isLowRamDevice = false, memoryClassMb = 256)
+        )
     }
 }

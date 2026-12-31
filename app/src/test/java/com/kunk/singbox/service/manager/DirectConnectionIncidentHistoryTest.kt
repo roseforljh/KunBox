@@ -2,8 +2,10 @@ package com.kunk.singbox.service.manager
 
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DirectConnectionIncidentHistoryTest {
@@ -63,6 +65,60 @@ class DirectConnectionIncidentHistoryTest {
                     )
                 ).size
             )
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `direct new event prefilter rejects updates and proxy events`() {
+        assertTrue(
+            DirectConnectionIncidentHistory.isDirectNewEvent(
+                ConnectionTrafficEventData(
+                    type = ConnectionTrafficAttributor.EVENT_NEW,
+                    id = "c1",
+                    outbound = "direct"
+                )
+            )
+        )
+        assertFalse(
+            DirectConnectionIncidentHistory.isDirectNewEvent(
+                ConnectionTrafficEventData(
+                    type = ConnectionTrafficAttributor.EVENT_UPDATE,
+                    id = "c1",
+                    outbound = "direct"
+                )
+            )
+        )
+        assertFalse(
+            DirectConnectionIncidentHistory.isDirectNewEvent(
+                ConnectionTrafficEventData(
+                    type = ConnectionTrafficAttributor.EVENT_NEW,
+                    id = "c2",
+                    outbound = "proxy"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `direct incident history caps retained snapshots across multiple batches`() {
+        val directory = Files.createTempDirectory("direct-incidents-cap").toFile()
+        val file = directory.resolve("incidents.jsonl")
+        try {
+            val history = DirectConnectionIncidentHistory(file, maxSnapshots = 3)
+            for (index in 1..5) {
+                history.recordNew(
+                    listOf(
+                        ConnectionTrafficEventData(
+                            type = ConnectionTrafficAttributor.EVENT_NEW,
+                            id = "conn-$index",
+                            outbound = "direct"
+                        )
+                    )
+                )
+            }
+            assertEquals(listOf("conn-3", "conn-4", "conn-5"), history.read().map { it.connectionId })
         } finally {
             directory.deleteRecursively()
         }

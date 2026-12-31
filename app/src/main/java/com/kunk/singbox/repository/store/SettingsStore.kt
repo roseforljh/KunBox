@@ -34,6 +34,8 @@ class SettingsStore private constructor(context: Context) {
         private const val APP_THEME_STYLE_MIGRATION_VERSION = 9
         private const val LOCAL_DNS_IP_DOH_MIGRATION_VERSION = 10
         private const val TRAFFIC_CAPTURE_MODE_MIGRATION_VERSION = 13
+        private const val LATENCY_CONCURRENCY_MIGRATION_VERSION = 14
+        private const val LEGACY_LATENCY_TEST_CONCURRENCY = 5
         private const val LEGACY_DEFAULT_FAKE_IP_RANGE = "198.18.0.0/15"
 
         @Volatile
@@ -54,6 +56,7 @@ class SettingsStore private constructor(context: Context) {
             result = migrateAppThemeStyle(version, result)
             result = migrateLocalDnsIpDoh(version, result)
             result = recoverLatencyTestUrl(result)
+            result = migrateLatencyConcurrency(version, result)
             result = migrateTrafficCaptureMode(version, result)
             val perAppPolicyRevision: Long? = runCatching { result.perAppPolicyRevision }.getOrNull()
             result = result.copy(perAppPolicyRevision = perAppPolicyRevision?.coerceAtLeast(0L) ?: 0L)
@@ -133,6 +136,16 @@ class SettingsStore private constructor(context: Context) {
                 return settings.copy(localDns = AppSettings.DEFAULT_LOCAL_DNS)
             }
             return settings
+        }
+
+        // 旧默认值 5 在批量测速里从未生效，随批量并发改造一起升级；用户改过的值保持不变
+        private fun migrateLatencyConcurrency(version: Int, settings: AppSettings): AppSettings {
+            if (version >= LATENCY_CONCURRENCY_MIGRATION_VERSION ||
+                settings.latencyTestConcurrency != LEGACY_LATENCY_TEST_CONCURRENCY
+            ) {
+                return settings
+            }
+            return settings.copy(latencyTestConcurrency = AppSettings.DEFAULT_LATENCY_TEST_CONCURRENCY)
         }
 
         private fun migrateTrafficCaptureMode(version: Int, settings: AppSettings): AppSettings {

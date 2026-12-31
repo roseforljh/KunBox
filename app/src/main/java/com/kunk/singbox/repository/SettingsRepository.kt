@@ -44,47 +44,7 @@ class SettingsRepository(private val context: Context) {
 
     private val settingsStore = SettingsStore.getInstance(context)
 
-    fun getDefaultRuleSets(): List<RuleSet> {
-        val geositeBase = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
-        val geoipBase = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set"
-        return listOf(
-            RuleSet(
-                tag = "geosite-cn",
-                type = RuleSetType.REMOTE,
-                url = "$geositeBase/geosite-cn.srs",
-                enabled = false,
-                outboundMode = RuleSetOutboundMode.DIRECT
-            ),
-            RuleSet(
-                tag = "geoip-cn",
-                type = RuleSetType.REMOTE,
-                url = "$geoipBase/geoip-cn.srs",
-                enabled = false,
-                outboundMode = RuleSetOutboundMode.DIRECT
-            ),
-            RuleSet(
-                tag = "geosite-geolocation-!cn",
-                type = RuleSetType.REMOTE,
-                url = "$geositeBase/geosite-geolocation-!cn.srs",
-                enabled = false,
-                outboundMode = RuleSetOutboundMode.PROXY
-            ),
-            RuleSet(
-                tag = "geosite-category-ads-all",
-                type = RuleSetType.REMOTE,
-                url = "$geositeBase/geosite-category-ads-all.srs",
-                enabled = false,
-                outboundMode = RuleSetOutboundMode.BLOCK
-            ),
-            RuleSet(
-                tag = "geosite-private",
-                type = RuleSetType.REMOTE,
-                url = "$geositeBase/geosite-private.srs",
-                enabled = false,
-                outboundMode = RuleSetOutboundMode.DIRECT
-            )
-        )
-    }
+    fun getDefaultRuleSets(): List<RuleSet> = createDefaultRuleSets()
 
     val settings: StateFlow<AppSettings> = settingsStore.settings
 
@@ -599,108 +559,9 @@ class SettingsRepository(private val context: Context) {
             }
 
             val currentMirrorUrl = currentSettings.ghProxyMirror.url
-            val rawPrefix = "https://raw.githubusercontent.com/"
-            val cdnPrefix = "https://cdn.jsdelivr.net/gh/"
-
-            val migratedRuleSets = currentSettings.ruleSets.map { ruleSet ->
-                var updatedUrl = ruleSet.url
-                var updatedTag = ruleSet.tag
-
-                if (updatedTag.equals("geosite-ads", ignoreCase = true)) {
-                    updatedTag = "geosite-category-ads-all"
-                }
-
-                if (updatedUrl.contains("geosite-ads.srs")) {
-                    updatedUrl = updatedUrl.replace("geosite-ads.srs", "geosite-category-ads-all.srs")
-                }
-
-                var rawUrl = updatedUrl
-
-                // Fix corrupted URLs: https://ghp.ci/https://raw.githubusercontent.com/...
-                val proxyPrefixes = listOf(
-                    "https://ghp.ci/",
-                    "https://mirror.ghproxy.com/",
-                    "https://ghproxy.com/",
-                    "https://ghproxy.net/",
-                    "https://ghfast.top/",
-                    "https://gh-proxy.com/"
-                )
-
-                for (proxy in proxyPrefixes) {
-                    if (rawUrl.startsWith(proxy)) {
-                        val afterProxy = rawUrl.removePrefix(proxy)
-                        if (afterProxy.startsWith("http://") || afterProxy.startsWith("https://")) {
-                            // Extract clean path from corrupted URL
-                            val withoutProtocol = afterProxy
-                                .removePrefix("https://")
-                                .removePrefix("http://")
-                            val firstSlash = withoutProtocol.indexOf('/')
-                            if (firstSlash > 0) {
-                                rawUrl = "/" + withoutProtocol.substring(firstSlash)
-                            } else {
-                                rawUrl = "/" + withoutProtocol
-                            }
-                        } else if (afterProxy.startsWith("/")) {
-                            rawUrl = afterProxy
-                        } else {
-                            rawUrl = afterProxy
-                        }
-                        break
-                    }
-                }
-
-                // Handle CDN format
-                if (rawUrl.startsWith(cdnPrefix)) {
-                    val path = rawUrl.removePrefix(cdnPrefix)
-                    val parts = path.split("@", limit = 2)
-                    if (parts.size == 2) {
-                        val userRepo = parts[0]
-                        val branchPath = parts[1]
-                        rawUrl = "$rawPrefix$userRepo/$branchPath"
-                    }
-                }
-
-                // Handle remaining raw.githubusercontent.com URLs
-                if (rawUrl.contains("raw.githubusercontent.com") && !rawUrl.startsWith(rawPrefix)) {
-                    val path = rawUrl.substringAfter("raw.githubusercontent.com/")
-                    if (path.startsWith("http://") || path.startsWith("https://")) {
-                        val cleanPath = path
-                            .removePrefix("https://")
-                            .removePrefix("http://")
-                        rawUrl = rawPrefix + cleanPath
-                    } else if (path.contains("raw.githubusercontent.com/")) {
-                        rawUrl = rawPrefix + path.substringAfter("raw.githubusercontent.com/")
-                    } else {
-                        rawUrl = rawPrefix + path
-                    }
-                }
-
-                if (currentMirrorUrl.contains("cdn.jsdelivr.net")) {
-                    if (rawUrl.startsWith(rawPrefix)) {
-                        val path = rawUrl.removePrefix(rawPrefix)
-                        val parts = path.split("/", limit = 4)
-                        if (parts.size >= 4) {
-                            val user = parts[0]
-                            val repo = parts[1]
-                            val branch = parts[2]
-                            val filePath = parts[3]
-                            updatedUrl = "$cdnPrefix$user/$repo@$branch/$filePath"
-                        }
-                    }
-                } else if (currentMirrorUrl != rawPrefix) {
-                    if (rawUrl.startsWith(rawPrefix)) {
-                        updatedUrl = rawUrl.replace(rawPrefix, currentMirrorUrl)
-                    }
-                } else {
-                    updatedUrl = rawUrl
-                }
-
-                if (updatedUrl != ruleSet.url || updatedTag != ruleSet.tag) {
-                    ruleSet.copy(tag = updatedTag, url = updatedUrl)
-                } else {
-                    ruleSet
-                }
-            }.distinctBy { it.tag }
+            val migratedRuleSets = currentSettings.ruleSets
+                .map { ruleSet -> migrateLegacyRuleSet(ruleSet, currentMirrorUrl) }
+                .distinctBy { it.tag }
 
             if (migratedRuleSets != currentSettings.ruleSets) {
                 Log.i("SettingsRepository", "Saving migrated rule sets")
@@ -764,62 +625,7 @@ class SettingsRepository(private val context: Context) {
             current: AppSettings,
             imported: AppSettings,
             importRules: Boolean
-        ): AppSettings {
-            val normalizedRuleSetAutoUpdateInterval =
-                com.kunk.singbox.service.RuleSetAutoUpdateWorker.normalizeIntervalMinutes(
-                    imported.ruleSetAutoUpdateInterval
-                )
-            val normalized = imported.copy(
-                trafficCaptureMode = imported.resolvedTrafficCaptureMode(),
-                tunEnabled = imported.resolvedTrafficCaptureMode() == TrafficCaptureMode.VPN,
-                appThemeStyle = normalizeAppThemeStyle(imported),
-                fakeIpRange = normalizeFakeIpRange(imported),
-                proxyPort = sanitizeProxyPort(imported.proxyPort),
-                latencyTestUrl = AppSettings.validateLatencyTestUrl(imported.latencyTestUrl)
-                    ?: current.latencyTestUrl,
-                latencyTestConcurrency = sanitizeLatencyTestConcurrency(imported.latencyTestConcurrency),
-                ruleSetAutoUpdateInterval = normalizedRuleSetAutoUpdateInterval,
-                perAppPolicyRevision = if (
-                    imported.vpnAppMode != current.vpnAppMode ||
-                    PerAppVpnPolicy.parsePackageNames(imported.vpnAllowlist) !=
-                    PerAppVpnPolicy.parsePackageNames(current.vpnAllowlist) ||
-                    PerAppVpnPolicy.parsePackageNames(imported.vpnBlocklist) !=
-                    PerAppVpnPolicy.parsePackageNames(current.vpnBlocklist)
-                ) {
-                    PerAppVpnPolicy.nextRevision(current.perAppPolicyRevision)
-                } else {
-                    current.perAppPolicyRevision
-                }
-            )
-
-            return if (importRules) {
-                normalized
-            } else {
-                normalized.copy(
-                    routingMode = current.routingMode,
-                    defaultRule = current.defaultRule,
-                    vpnAppMode = current.vpnAppMode,
-                    vpnAllowlist = current.vpnAllowlist,
-                    vpnBlocklist = current.vpnBlocklist,
-                    customRules = current.customRules,
-                    ruleSets = current.ruleSets,
-                    appRules = current.appRules,
-                    appGroups = current.appGroups,
-                    perAppPolicyRevision = current.perAppPolicyRevision,
-                    ruleSetAutoUpdateEnabled = current.ruleSetAutoUpdateEnabled,
-                    ruleSetAutoUpdateInterval = current.ruleSetAutoUpdateInterval
-                )
-            }
-        }
-
-        private fun normalizeFakeIpRange(settings: AppSettings): String {
-            val fakeIpRange: String? = runCatching { settings.fakeIpRange }.getOrNull()
-            return fakeIpRange?.takeIf { it.isNotBlank() } ?: AppSettings.DEFAULT_FAKE_IP_RANGE
-        }
-
-        private fun normalizeAppThemeStyle(settings: AppSettings): AppThemeStyle {
-            return runCatching { settings.appThemeStyle }.getOrNull() ?: AppThemeStyle.DEFAULT
-        }
+        ): AppSettings = buildImportedAppSettings(current, imported, importRules)
 
         internal fun sanitizeProxyPort(value: Int): Int {
             return value.coerceIn(MIN_PROXY_PORT, MAX_PROXY_PORT)
@@ -828,5 +634,120 @@ class SettingsRepository(private val context: Context) {
         internal fun sanitizeLatencyTestConcurrency(value: Int): Int {
             return value.coerceIn(MIN_LATENCY_TEST_CONCURRENCY, MAX_LATENCY_TEST_CONCURRENCY)
         }
+    }
+}
+
+private fun createDefaultRuleSets(): List<RuleSet> {
+    val geositeBase = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
+    val geoipBase = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set"
+    return listOf(
+        RuleSet(
+            tag = "geosite-cn",
+            type = RuleSetType.REMOTE,
+            url = "$geositeBase/geosite-cn.srs",
+            enabled = false,
+            outboundMode = RuleSetOutboundMode.DIRECT
+        ),
+        RuleSet(
+            tag = "geoip-cn",
+            type = RuleSetType.REMOTE,
+            url = "$geoipBase/geoip-cn.srs",
+            enabled = false,
+            outboundMode = RuleSetOutboundMode.DIRECT
+        ),
+        RuleSet(
+            tag = "geosite-geolocation-!cn",
+            type = RuleSetType.REMOTE,
+            url = "$geositeBase/geosite-geolocation-!cn.srs",
+            enabled = false,
+            outboundMode = RuleSetOutboundMode.PROXY
+        ),
+        RuleSet(
+            tag = "geosite-category-ads-all",
+            type = RuleSetType.REMOTE,
+            url = "$geositeBase/geosite-category-ads-all.srs",
+            enabled = false,
+            outboundMode = RuleSetOutboundMode.BLOCK
+        ),
+        RuleSet(
+            tag = "geosite-private",
+            type = RuleSetType.REMOTE,
+            url = "$geositeBase/geosite-private.srs",
+            enabled = false,
+            outboundMode = RuleSetOutboundMode.DIRECT
+        )
+    )
+}
+
+private fun migrateLegacyRuleSet(ruleSet: RuleSet, mirrorUrl: String): RuleSet {
+    val updatedTag = if (ruleSet.tag.equals("geosite-ads", ignoreCase = true)) {
+        "geosite-category-ads-all"
+    } else {
+        ruleSet.tag
+    }
+    val renamedUrl = if (ruleSet.url.contains("geosite-ads.srs")) {
+        ruleSet.url.replace("geosite-ads.srs", "geosite-category-ads-all.srs")
+    } else {
+        ruleSet.url
+    }
+    val updatedUrl = RuleSetRepository.normalizeRuleSetUrl(renamedUrl, mirrorUrl)
+    return if (updatedUrl != ruleSet.url || updatedTag != ruleSet.tag) {
+        ruleSet.copy(tag = updatedTag, url = updatedUrl)
+    } else {
+        ruleSet
+    }
+}
+
+private fun buildImportedAppSettings(
+    current: AppSettings,
+    imported: AppSettings,
+    importRules: Boolean
+): AppSettings {
+    val normalizedRuleSetAutoUpdateInterval =
+        com.kunk.singbox.service.RuleSetAutoUpdateWorker.normalizeIntervalMinutes(
+            imported.ruleSetAutoUpdateInterval
+        )
+    val fakeIpRange: String? = runCatching { imported.fakeIpRange }.getOrNull()
+    val appThemeStyle = runCatching { imported.appThemeStyle }.getOrNull() ?: AppThemeStyle.DEFAULT
+    val normalized = imported.copy(
+        trafficCaptureMode = imported.resolvedTrafficCaptureMode(),
+        tunEnabled = imported.resolvedTrafficCaptureMode() == TrafficCaptureMode.VPN,
+        appThemeStyle = appThemeStyle,
+        fakeIpRange = fakeIpRange?.takeIf { it.isNotBlank() } ?: AppSettings.DEFAULT_FAKE_IP_RANGE,
+        proxyPort = SettingsRepository.sanitizeProxyPort(imported.proxyPort),
+        latencyTestUrl = AppSettings.validateLatencyTestUrl(imported.latencyTestUrl)
+            ?: current.latencyTestUrl,
+        latencyTestConcurrency = SettingsRepository.sanitizeLatencyTestConcurrency(imported.latencyTestConcurrency),
+        ruleSetAutoUpdateInterval = normalizedRuleSetAutoUpdateInterval,
+        perAppPolicyRevision = if (
+            imported.vpnAppMode != current.vpnAppMode ||
+            PerAppVpnPolicy.parsePackageNames(imported.vpnAllowlist) !=
+            PerAppVpnPolicy.parsePackageNames(current.vpnAllowlist) ||
+            PerAppVpnPolicy.parsePackageNames(imported.vpnBlocklist) !=
+            PerAppVpnPolicy.parsePackageNames(current.vpnBlocklist)
+        ) {
+            PerAppVpnPolicy.nextRevision(current.perAppPolicyRevision)
+        } else {
+            current.perAppPolicyRevision
+        }
+    )
+
+    return if (importRules) {
+        normalized
+    } else {
+        normalized.copy(
+            routingMode = current.routingMode,
+            defaultRule = current.defaultRule,
+            vpnAppMode = current.vpnAppMode,
+            vpnAllowlist = current.vpnAllowlist,
+            vpnBlocklist = current.vpnBlocklist,
+            customRules = current.customRules,
+            ruleSets = current.ruleSets,
+            appRules = current.appRules,
+            appGroups = current.appGroups,
+            perAppPolicyRevision = current.perAppPolicyRevision,
+            ruleSetAutoUpdateEnabled = current.ruleSetAutoUpdateEnabled,
+            ruleSetAutoUpdateInterval = current.ruleSetAutoUpdateInterval
+        )
     }
 }

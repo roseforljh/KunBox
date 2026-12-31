@@ -291,6 +291,14 @@ class InstalledAppsRepository private constructor(private val context: Context) 
 
     private fun currentUserId(): Int = context.applicationInfo.uid / 100_000
 
+    fun trimMemory(clearAll: Boolean) {
+        if (clearAll) {
+            iconCache.evictAll()
+        } else {
+            iconCache.trimToSize(iconCache.maxSize() / 2)
+        }
+    }
+
     fun needsLoading(): Boolean {
         return when (_loadingState.value) {
             LoadingState.Idle, is LoadingState.Error -> true
@@ -300,8 +308,9 @@ class InstalledAppsRepository private constructor(private val context: Context) 
 
     companion object {
         private const val TAG = "InstalledAppsRepository"
-        private const val ICON_SIZE_PX = 160
-        private const val ICON_CACHE_MAX_KB = 8 * 1024
+        // 列表图标最大渲染 32dp（xxxhdpi 约 96~128px），96px 可减少约 64% Bitmap 内存占用。
+        private const val ICON_SIZE_PX = 96
+        private const val ICON_CACHE_MAX_KB = 3 * 1024
         private const val SNAPSHOT_FILE_NAME = "installed_apps_snapshot.json"
 
         internal fun filterInstalledSnapshot(
@@ -330,6 +339,10 @@ class InstalledAppsRepository private constructor(private val context: Context) 
                     instance = it
                 }
             }
+        }
+
+        fun trimMemoryIfInitialized(clearAll: Boolean) {
+            instance?.trimMemory(clearAll)
         }
     }
 }

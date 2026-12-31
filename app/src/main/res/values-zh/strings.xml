@@ -161,7 +161,7 @@
     <string name="connection_settings_append_http_proxy">追加 HTTP 代理至 VPN</string>
     <string name="connection_settings_append_http_proxy_subtitle">将本地 HTTP 代理设置为系统代理 (Android 10+)</string>
     <string name="connection_settings_latency_concurrency">延迟测试并发数</string>
-    <string name="connection_settings_latency_concurrency_subtitle">批量延迟测试的并发请求数 (默认: 10)</string>
+    <string name="connection_settings_latency_concurrency_subtitle">批量延迟测试的并发请求数 (默认: 16)</string>
     <string name="connection_settings_latency_timeout">延迟超时时间 (ms)</string>
     <string name="connection_settings_latency_timeout_subtitle">单次延迟测试的超时时间 (默认: 2000ms)</string>
 

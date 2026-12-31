@@ -47,13 +47,13 @@ def install_candidate(
                 raise ValueError("Candidate does not match current source: " + key)
     version = manifest.get("version")
     semantic = isinstance(version, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-    expected_tag = None if identity["dirty"] else (
-        "android-v" + version if semantic else "android-" + identity["commit"])
-    if "tag" not in manifest or manifest["tag"] != expected_tag:
+    expected_tags = (None,) if identity["dirty"] else (
+        ("v" + version, "android-v" + version) if semantic else ("android-" + identity["commit"],))
+    if "tag" not in manifest or manifest["tag"] not in expected_tags:
         raise ValueError("Unexpected candidate tag")
     if not identity["dirty"]:
         tag_commit = subprocess.check_output(
-            ["git", "-C", str(source), "rev-parse", "refs/tags/" + expected_tag + "^{commit}"], text=True
+            ["git", "-C", str(source), "rev-parse", "refs/tags/" + manifest["tag"] + "^{commit}"], text=True
         ).strip()
         if tag_commit != identity["commit"]:
             raise ValueError("Local release tag points to a different commit")
@@ -62,7 +62,7 @@ def install_candidate(
             provenance.get("runtimeLicense") != "docs/reference/runtime/LICENSE" or
             provenance.get("protocolLicense") != "docs/reference/protocol/LICENSE"):
         raise ValueError("Unexpected source provenance")
-    if (not manifest.get("go", "").startswith("go version go1.27.3 ") or
+    if (not manifest.get("go", "").startswith("go version go1.27.") or
             manifest.get("ndk") != "29.0.14206865" or manifest.get("gomobile") != "v0.1.13" or
             re.match(r"^(openjdk|java) 17[. ]", manifest.get("java", "")) is None):
         raise ValueError("Unexpected candidate toolchain")

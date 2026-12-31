@@ -1,6 +1,7 @@
 package com.kunk.singbox.utils.dns
 
 import android.util.Log
+import com.kunk.singbox.utils.NetworkClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,6 +17,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class DnsResolveResult(
@@ -27,8 +30,21 @@ data class DnsResolveResult(
 }
 
 class DnsResolver(
-    private val client: OkHttpClient = createDefaultClient()
+    private val client: OkHttpClient = createDefaultClient(),
+    private val clockMs: () -> Long = System::currentTimeMillis
 ) {
+    private data class CachedDnsEntry(
+        val result: DnsResolveResult,
+        val expiresAtMs: Long
+    )
+
+    internal data class ParsedDnsAnswer(
+        val ip: String,
+        val ttlSeconds: Long
+    )
+
+    private val resolveCache = ConcurrentHashMap<String, CachedDnsEntry>()
+
     companion object {
         private const val TAG = "DnsResolver"
 
@@ -38,15 +54,21 @@ class DnsResolver(
 
         internal const val DNS_TYPE_A = 1
         internal const val DNS_TYPE_AAAA = 28
+        private const val MIN_CACHE_TTL_MS = 30_000L
+        private const val MAX_CACHE_TTL_MS = 300_000L
+        private const val SYSTEM_CACHE_TTL_MS = 60_000L
+        private const val MAX_CACHE_ENTRIES = 256
 
         private val IPV4_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")
         private val IPV6_REGEX = Regex("^[0-9a-fA-F:]+$")
 
         private fun createDefaultClient(): OkHttpClient {
-            return OkHttpClient.Builder()
+            // 复用全局连接池与 Dispatcher，支持 HTTP/2 多路复用并避免重复创建线程池。
+            return NetworkClient.newBuilder()
                 .connectTimeout(3, TimeUnit.SECONDS)
                 .readTimeout(3, TimeUnit.SECONDS)
                 .writeTimeout(3, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -55,6 +77,39 @@ class DnsResolver(
         fun isIpAddress(host: String): Boolean {
             return IPV4_REGEX.matches(host) || (host.contains(":") && IPV6_REGEX.matches(host))
         }
+    }
+
+    internal val httpClientForTest: OkHttpClient
+        get() = client
+
+    fun clearCache() {
+        resolveCache.clear()
+    }
+
+    private fun cacheKey(domain: String, dohServer: String?): String {
+        return "${dohServer ?: "system"}|${domain.trim().lowercase(Locale.ROOT)}"
+    }
+
+    private fun getCachedResult(key: String): DnsResolveResult? {
+        val entry = resolveCache[key] ?: return null
+        if (clockMs() >= entry.expiresAtMs) {
+            resolveCache.remove(key, entry)
+            return null
+        }
+        return entry.result
+    }
+
+    private fun putCachedResult(key: String, result: DnsResolveResult, ttlMs: Long) {
+        if (!result.isSuccess) return
+        val now = clockMs()
+        if (resolveCache.size >= MAX_CACHE_ENTRIES) {
+            resolveCache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (resolveCache.size >= MAX_CACHE_ENTRIES) {
+                resolveCache.clear()
+            }
+        }
+        val clampedTtlMs = ttlMs.coerceIn(MIN_CACHE_TTL_MS, MAX_CACHE_TTL_MS)
+        resolveCache[key] = CachedDnsEntry(result = result, expiresAtMs = now + clampedTtlMs)
     }
 
     /**
@@ -89,7 +144,7 @@ class DnsResolver(
         domain: String,
         dohServer: String,
         queryType: Int = DNS_TYPE_A
-    ): DnsResolveResult = suspendCancellableCoroutine { cont ->
+    ): Pair<DnsResolveResult, Long> = suspendCancellableCoroutine { cont ->
         val query = buildDnsQuery(domain, queryType)
 
         val request = Request.Builder()
@@ -109,7 +164,7 @@ class DnsResolver(
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
                 if (cont.isActive) {
                     Log.w(TAG, "DoH resolve failed for $domain: ${e.message}")
-                    cont.resume(DnsResolveResult(null, "doh", e.message))
+                    cont.resume(DnsResolveResult(null, "doh", e.message) to 0L)
                 }
             }
 
@@ -121,28 +176,28 @@ class DnsResolver(
 
                 response.use { resp ->
                     if (!resp.isSuccessful) {
-                        cont.resume(DnsResolveResult(null, "doh", "HTTP ${resp.code}"))
+                        cont.resume(DnsResolveResult(null, "doh", "HTTP ${resp.code}") to 0L)
                         return
                     }
 
-                    val body = resp.body?.bytes()
-                    if (body == null) {
-                        cont.resume(DnsResolveResult(null, "doh", "Empty response"))
+                    val body = resp.body.bytes()
+                    if (body.isEmpty()) {
+                        cont.resume(DnsResolveResult(null, "doh", "Empty response") to 0L)
                         return
                     }
 
-                    val ip = try {
-                        parseDnsResponse(body)
+                    val parsed = try {
+                        parseDnsAnswer(body)
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to parse DoH response for $domain: ${e.message}")
-                        cont.resume(DnsResolveResult(null, "doh", e.message))
+                        cont.resume(DnsResolveResult(null, "doh", e.message) to 0L)
                         return
                     }
-                    if (ip != null) {
-                        Log.d(TAG, "DoH resolved $domain -> $ip")
-                        cont.resume(DnsResolveResult(ip, "doh"))
+                    if (parsed != null) {
+                        Log.d(TAG, "DoH resolved $domain -> ${parsed.ip} (ttl=${parsed.ttlSeconds}s)")
+                        cont.resume(DnsResolveResult(parsed.ip, "doh") to parsed.ttlSeconds * 1_000L)
                     } else {
-                        cont.resume(DnsResolveResult(null, "doh", "No A/AAAA record found"))
+                        cont.resume(DnsResolveResult(null, "doh", "No A/AAAA record found") to 0L)
                     }
                 }
             }
@@ -160,16 +215,27 @@ class DnsResolver(
             return@withContext DnsResolveResult(domain, "direct")
         }
 
+        val key = cacheKey(domain, dohServer)
+        getCachedResult(key)?.let { return@withContext it }
+
         if (dohServer != null) {
-            val dohResultA = resolveViaDoHAsync(domain, dohServer, DNS_TYPE_A)
-            if (dohResultA.isSuccess) return@withContext dohResultA
-            val dohResultAAAA = resolveViaDoHAsync(domain, dohServer, DNS_TYPE_AAAA)
-            if (dohResultAAAA.isSuccess) return@withContext dohResultAAAA
+            val (dohResultA, ttlMsA) = resolveViaDoHAsync(domain, dohServer, DNS_TYPE_A)
+            if (dohResultA.isSuccess) {
+                putCachedResult(key, dohResultA, ttlMsA)
+                return@withContext dohResultA
+            }
+            val (dohResultAAAA, ttlMsAAAA) = resolveViaDoHAsync(domain, dohServer, DNS_TYPE_AAAA)
+            if (dohResultAAAA.isSuccess) {
+                putCachedResult(key, dohResultAAAA, ttlMsAAAA)
+                return@withContext dohResultAAAA
+            }
             Log.w(TAG, "DoH failed for $domain")
             return@withContext dohResultA
         }
 
-        resolveViaSystem(domain)
+        resolveViaSystem(domain).also { result ->
+            if (result.isSuccess) putCachedResult(key, result, SYSTEM_CACHE_TTL_MS)
+        }
     }
 
     /**
@@ -203,7 +269,11 @@ class DnsResolver(
     }
 
     internal fun parseDnsResponseForTest(data: ByteArray): String? {
-        return parseDnsResponse(data)
+        return parseDnsAnswer(data)?.ip
+    }
+
+    internal fun parseDnsAnswerForTest(data: ByteArray): ParsedDnsAnswer? {
+        return parseDnsAnswer(data)
     }
 
     /**
@@ -244,7 +314,7 @@ class DnsResolver(
 
     /**
      */
-    private fun parseDnsResponse(data: ByteArray): String? {
+    private fun parseDnsAnswer(data: ByteArray): ParsedDnsAnswer? {
         if (data.size < 12) return null
 
         val buffer = ByteBuffer.wrap(data)
@@ -266,10 +336,10 @@ class DnsResolver(
 
                 val type = buffer.short.toInt() and 0xFFFF
                 buffer.short // Class
-                buffer.int // TTL
+                val ttlSeconds = buffer.int.toLong() and 0xFFFFFFFFL
                 val rdLength = buffer.short.toInt() and 0xFFFF
                 val ip = parseAnswerAddress(buffer, type, rdLength)
-                if (ip != null) return ip
+                if (ip != null) return ParsedDnsAnswer(ip = ip, ttlSeconds = ttlSeconds)
             }
         }
 

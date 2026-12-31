@@ -161,7 +161,7 @@
     <string name="connection_settings_append_http_proxy">Append HTTP Proxy to VPN</string>
     <string name="connection_settings_append_http_proxy_subtitle">Set local HTTP proxy as system proxy (Android 10+)</string>
     <string name="connection_settings_latency_concurrency">Latency Test Concurrency</string>
-    <string name="connection_settings_latency_concurrency_subtitle">Concurrent requests for batch latency testing (default: 10)</string>
+    <string name="connection_settings_latency_concurrency_subtitle">Concurrent requests for batch latency testing (default: 16)</string>
     <string name="connection_settings_latency_timeout">Latency Timeout (ms)</string>
     <string name="connection_settings_latency_timeout_subtitle">Timeout for single latency test (default: 2000ms)</string>
 

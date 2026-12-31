@@ -2,6 +2,7 @@
 
 package com.kunk.singbox.core
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Process
 import android.util.Log
@@ -25,19 +26,11 @@ import io.raybox.raybox.*
 import io.raybox.raybox.Raybox as Libbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.net.ServerSocket
 import java.net.URI
-import java.net.InetSocketAddress
-import java.net.Socket
 import com.kunk.singbox.utils.PreciseLatencyTester
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -155,8 +148,6 @@ class SingBoxCore private constructor(internal val context: Context) {
     @Suppress("UnusedPrivateProperty")
     internal val libboxMutex = kotlinx.coroutines.sync.Mutex()
 
-    internal val httpProxySemaphore = Semaphore(3)
-
     companion object {
         internal const val TAG = "SingBoxCore"
 
@@ -170,8 +161,28 @@ class SingBoxCore private constructor(internal val context: Context) {
 
         internal const val LATENCY_LOCAL_DNS_TAG = "local"
         internal const val DEFAULT_PORT_READY_TIMEOUT_MS = 3_000L
+        internal const val LIBBOX_LOG_MAX_LINES = 500L
+        internal const val LOW_RAM_KERNEL_MEMORY_LIMIT_BYTES = 64L * 1024L * 1024L
+        internal const val DEFAULT_KERNEL_MEMORY_LIMIT_BYTES = 96L * 1024L * 1024L
+        internal const val LOW_MEMORY_CLASS_THRESHOLD_MB = 192
         internal val REGEX_IPV4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
         internal val REGEX_IPV6 = Regex("^[0-9a-fA-F:]+$")
+
+        internal fun resolveKernelMemoryLimitBytes(isLowRamDevice: Boolean, memoryClassMb: Int): Long {
+            return if (isLowRamDevice || (memoryClassMb in 1..LOW_MEMORY_CLASS_THRESHOLD_MB)) {
+                LOW_RAM_KERNEL_MEMORY_LIMIT_BYTES
+            } else {
+                DEFAULT_KERNEL_MEMORY_LIMIT_BYTES
+            }
+        }
+
+        private fun resolveKernelMemoryLimitBytes(context: Context): Long {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            return resolveKernelMemoryLimitBytes(
+                isLowRamDevice = am?.isLowRamDevice == true,
+                memoryClassMb = am?.memoryClass ?: 0
+            )
+        }
 
         fun getInstance(context: Context): SingBoxCore {
             return instance ?: synchronized(this) {
@@ -352,6 +363,11 @@ class SingBoxCore private constructor(internal val context: Context) {
                 basePath = baseDir.absolutePath
                 workingPath = workDir.absolutePath
                 this.tempPath = tempDir.absolutePath
+                logMaxLines = LIBBOX_LOG_MAX_LINES
+                // 启用 Go 软内存上限与阈值 GC 归还物理内存，禁用强制重置网络避免中断连接。
+                oomKillerEnabled = true
+                oomKillerDisabled = true
+                oomMemoryLimit = resolveKernelMemoryLimitBytes(appContext)
             }
 
             if (!libboxSetupDone.compareAndSet(false, true)) return
@@ -396,38 +412,6 @@ class SingBoxCore private constructor(internal val context: Context) {
         }
     }
     fun isLibboxAvailable(): Boolean = libboxAvailable
-    private suspend fun testOutboundLatencyWithOfflineTemporaryService(
-        outbound: Outbound,
-        settings: com.kunk.singbox.model.AppSettings? = null,
-        dependencyOutbounds: List<Outbound> = emptyList(),
-        dnsConfig: DnsConfig? = null,
-        trafficKind: LatencyProbeTrafficKind
-    ): Long = withContext(Dispatchers.IO) {
-        if (!libboxAvailable) return@withContext -1L
-
-        val finalSettings = settings ?: SettingsRepository.getInstance(context).settings.first()
-        val url = adjustUrlForMode(
-            AppSettings.requireLatencyTestUrl(finalSettings.latencyTestUrl),
-            finalSettings.latencyTestMethod
-        )
-        val timeoutMs = finalSettings.latencyTestTimeout
-
-        return@withContext try {
-            testWithLocalHttpProxy(
-                outbound,
-                url,
-                timeoutMs,
-                dependencyOutbounds,
-                finalSettings,
-                dnsConfig,
-                trafficKind
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Temporary HTTP proxy latency test failed: ${e.message}")
-            -1L
-        }
-    }
-
     internal fun resolveDependencyOutbounds(
         outbound: Outbound,
         allOutbounds: List<Outbound>
@@ -480,177 +464,23 @@ class SingBoxCore private constructor(internal val context: Context) {
         }
     }
 
-    private suspend fun testWithLocalHttpProxy(
-        outbound: Outbound,
-        targetUrl: String,
-        timeoutMs: Int,
-        dependencyOutbounds: List<Outbound> = emptyList(),
-        settings: AppSettings,
-        dnsConfig: DnsConfig? = null,
-        trafficKind: LatencyProbeTrafficKind
-    ): Long = withContext(Dispatchers.IO) {
-
-        httpProxySemaphore.withPermit {
-            libboxMutex.withLock {
-                testWithLocalHttpProxyInternal(
-                    outbound,
-                    targetUrl,
-                    timeoutMs,
-                    dependencyOutbounds,
-                    settings,
-                    dnsConfig,
-                    trafficKind
-                )
-            }
-        }
-    }
-
-    @Suppress("LongMethod", "CyclomaticComplexMethod", "CognitiveComplexMethod", "NestedBlockDepth")
-    private suspend fun testWithLocalHttpProxyInternal(
-        outbound: Outbound,
-        targetUrl: String,
-        timeoutMs: Int,
-        dependencyOutbounds: List<Outbound> = emptyList(),
-        settings: AppSettings,
-        dnsConfig: DnsConfig? = null,
-        trafficKind: LatencyProbeTrafficKind
-    ): Long {
-
-        val port = allocateLocalPort()
-        val inbound = com.kunk.singbox.model.Inbound(
-            type = "mixed",
-            tag = "test-in",
-            listen = "127.0.0.1",
-            listenPort = port
-        )
-
-        return try {
-            // WireGuard 仅作为 endpoint；逻辑 outbound 仅用于路由 tag
-            val preparedTarget = prepareLatencyProbeTarget(outbound) ?: return -1L
-            val preparedDependencies = dependencyOutbounds.mapNotNull { prepareLatencyProbeTarget(it) }
-            val probeParts = assembleLatencyProbeParts(
-                targets = listOf(preparedTarget),
-                dependencySourceOutbounds = preparedDependencies
-            ) ?: return -1L
-
-            val testDbPath = File(tempDir, "test_${UUID.randomUUID()}.db").absolutePath
-            val dnsOutbounds = probeParts.outbounds + listOf(preparedTarget)
-            val config = SingBoxConfig(
-                log = com.kunk.singbox.model.LogConfig(level = "debug", timestamp = true),
-                // sing-box 1.13+: 不设 detour 即为直连
-                dns = dnsConfig ?: buildLatencyTestDnsConfig(settings, dnsOutbounds),
-                inbounds = listOf(inbound),
-                outbounds = probeParts.outbounds,
-                endpoints = probeParts.endpoints.takeIf { it.isNotEmpty() },
-                route = com.kunk.singbox.model.RouteConfig(
-                    rules = listOf(
-                        com.kunk.singbox.model.RouteRule(protocolRaw = listOf("dns"), outbound = "direct"),
-                        com.kunk.singbox.model.RouteRule(inbound = listOf("test-in"), outbound = preparedTarget.tag)
-                    ),
-                    finalOutbound = "direct",
-                    autoDetectInterface = true,
-                    defaultDomainResolver = com.kunk.singbox.model.DomainResolveConfig(
-                        server = LATENCY_LOCAL_DNS_TAG,
-                        strategy = "prefer_ipv4"
-                    )
-                ),
-                experimental = com.kunk.singbox.model.ExperimentalConfig(
-                    cacheFile = com.kunk.singbox.model.CacheFileConfig(
-                        enabled = false,
-                        path = testDbPath,
-                        storeFakeip = false
-                    )
-                )
-            )
-
-            val configJson = gson.toJson(stripLatencyRuntimeMetadata(config))
-            var commandServer: io.raybox.raybox.CommandServer? = null
-            var trafficRecorder: TemporaryProbeTrafficRecorder? = null
-            try {
-                ensureLibboxSetup(context)
-                val platformInterface = TestPlatformInterface(context)
-                val serverHandler = TestCommandServerHandler()
-                commandServer = Libbox.newCommandServer(serverHandler, platformInterface)
-                commandServer.start()
-
-                val overrideOptions = OverrideOptions().apply {
-                    autoRedirect = false
-                }
-                commandServer.startOrReloadService(configJson, overrideOptions)
-                trafficRecorder = TemporaryProbeTrafficRecorder(context, trafficKind).also { it.start() }
-
-                val deadline = System.currentTimeMillis() + 500L
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        Socket().use { s ->
-                            s.soTimeout = 50
-                            s.connect(InetSocketAddress("127.0.0.1", port), 50)
-                        }
-                        break
-                    } catch (_: Exception) {
-                        delay(20)
-                    }
-                }
-
-                val result = PreciseLatencyTester.test(
-                    proxyPort = port,
-                    url = targetUrl,
-                    timeoutMs = timeoutMs,
-                    standard = latencyStandardForMethod(settings.latencyTestMethod),
-                    warmup = false
-                )
-                if (result.isSuccess && result.latencyMs <= timeoutMs) {
-                    result.latencyMs
-                } else {
-                    -1L
-                }
-            } finally {
-                trafficRecorder?.stopAndRecord()
-                try {
-                    runCatching { commandServer?.closeService() }
-                    commandServer?.close()
-                } catch (e: Exception) { Log.w(TAG, "Failed to close command server", e) }
-
-                try {
-                    File(testDbPath).delete()
-                    File("$testDbPath-shm").delete()
-                    File("$testDbPath-wal").delete()
-                } catch (e: Exception) { Log.w(TAG, "Failed to delete temp db files", e) }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Local HTTP proxy setup failed", e)
-            -1L
-        }
-    }
-
+    /** 单节点测速，与批量共用同一条链路。 */
     suspend fun testOutboundLatency(
         outbound: Outbound,
         allOutbounds: List<Outbound> = emptyList(),
         dnsConfig: DnsConfig? = null,
         timeoutOverrideMs: Int? = null,
         trafficKind: LatencyProbeTrafficKind = LatencyProbeTrafficKind.BACKGROUND_PROBE
-    ): Long = withContext(Dispatchers.IO) {
-        val settings = SettingsRepository.getInstance(context).settings.first()
-            .let { currentSettings ->
-                timeoutOverrideMs
-                    ?.takeIf { it > 0 }
-                    ?.let { currentSettings.copy(latencyTestTimeout = it) }
-                    ?: currentSettings
-            }
-
-        val dependencyOutbounds = if (allOutbounds.isNotEmpty()) {
-            resolveDependencyOutbounds(outbound, allOutbounds)
-        } else {
-            emptyList()
-        }
-
-        testOutboundLatencyWithOfflineTemporaryService(
-            outbound = outbound,
-            settings = settings,
-            dependencyOutbounds = dependencyOutbounds,
+    ): Long {
+        val result = AtomicLong(-1L)
+        testOutboundsLatency(
+            outbounds = listOf(outbound),
+            allOutbounds = allOutbounds,
             dnsConfig = dnsConfig,
+            timeoutOverrideMs = timeoutOverrideMs,
             trafficKind = trafficKind
-        )
+        ) { _, latency -> result.set(latency) }
+        return result.get()
     }
     @Suppress("LongParameterList")
     suspend fun testOutboundsLatency(
@@ -663,6 +493,10 @@ class SingBoxCore private constructor(internal val context: Context) {
         trafficKind: LatencyProbeTrafficKind = LatencyProbeTrafficKind.BACKGROUND_PROBE,
         onResult: (tag: String, latency: Long) -> Unit
     ) = withContext(Dispatchers.IO) {
+        if (!libboxAvailable) {
+            outbounds.forEach { onResult(it.tag, -1L) }
+            return@withContext
+        }
         val settings = SettingsRepository.getInstance(context).settings.first()
             .let { currentSettings ->
                 val timeout = timeoutOverrideMs?.takeIf { it > 0 } ?: currentSettings.latencyTestTimeout
@@ -679,47 +513,18 @@ class SingBoxCore private constructor(internal val context: Context) {
             AppSettings.requireLatencyTestUrl(settings.latencyTestUrl),
             settings.latencyTestMethod
         )
-        val timeoutMs = settings.latencyTestTimeout
-        val portReadyTimeoutMs = portReadyTimeoutOverrideMs?.takeIf { it > 0L } ?: DEFAULT_PORT_READY_TIMEOUT_MS
-        testOutboundsLatencyOfflineWithTemporaryService(
+        runLatencyBatches(
             outbounds = outbounds,
-            targetUrl = url,
-            timeoutMs = timeoutMs,
-            settings = settings,
-            dnsConfig = dnsConfig,
             dependencySourceOutbounds = allOutbounds,
-            portReadyTimeoutMs = portReadyTimeoutMs,
-            trafficKind = trafficKind,
-            onResult = onResult
+            request = LatencyBatchRequest(
+                targetUrl = url,
+                settings = settings,
+                dnsConfig = dnsConfig,
+                portReadyTimeoutMs = portReadyTimeoutOverrideMs?.takeIf { it > 0L } ?: DEFAULT_PORT_READY_TIMEOUT_MS,
+                trafficKind = trafficKind,
+                onResult = onResult
+            )
         )
-    }
-
-    internal fun allocateLocalPort(): Int {
-        var attempts = 0
-        val maxAttempts = 10
-        while (attempts < maxAttempts) {
-            try {
-                val socket = ServerSocket(0)
-                socket.reuseAddress = true
-                val port = socket.localPort
-                socket.close()
-                if (isPortAvailable(port)) {
-                    return port
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Port allocation attempt $attempts failed", e)
-            }
-            attempts++
-        }
-        throw RuntimeException("Failed to allocate local port after $maxAttempts attempts")
-    }
-
-    internal fun isPortAvailable(port: Int): Boolean {
-        return try {
-            ServerSocket(port).use { true }
-        } catch (e: Exception) {
-            false
-        }
     }
     suspend fun validateConfig(config: SingBoxConfig): Result<Unit> = withContext(Dispatchers.IO) {
         if (!libboxAvailable) {
