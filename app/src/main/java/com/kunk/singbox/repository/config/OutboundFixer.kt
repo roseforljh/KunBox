@@ -55,6 +55,8 @@ object OutboundFixer {
     private val REGEX_INTERVAL_DECIMAL = Regex("^\\d+\\.\\d+$")
     private val REGEX_INTERVAL_UNIT = Regex("^\\d+(\\.\\d+)?[smhSMH]$")
     private val REGEX_PORT_DASH = Regex("""^(\d+)\s*-\s*(\d+)$""")
+    private val REGEX_OBFS_MODE_KEY = Regex("(^|;)mode=")
+    private val REGEX_OBFS_HOST_KEY = Regex("(^|;)host=")
     private val REGEX_IPV4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val REGEX_IPV6 = Regex("^[0-9a-fA-F:]+$")
 
@@ -68,7 +70,7 @@ object OutboundFixer {
 
     fun fix(outbound: Outbound): Outbound {
         requireHysteria2RealmExclusivity(outbound)
-        var result = normalizeTransport(outbound)
+        var result = normalizeObfsPlugin(normalizeTransport(outbound))
         if (result.type == "vless" && result.packetEncoding.isNullOrBlank()) {
             result = result.copy(packetEncoding = null)
         }
@@ -309,6 +311,17 @@ object OutboundFixer {
         }
 
         return result
+    }
+
+    // 内核只注册了 obfs-local，且只读取 obfs / obfs-host；Clash 使用 obfs + mode / host
+    private fun normalizeObfsPlugin(outbound: Outbound): Outbound {
+        if (outbound.plugin?.lowercase() !in setOf("obfs", "simple-obfs", "obfs-local")) return outbound
+        return outbound.copy(
+            plugin = "obfs-local",
+            pluginOpts = outbound.pluginOpts
+                ?.replace(REGEX_OBFS_MODE_KEY, "$1obfs=")
+                ?.replace(REGEX_OBFS_HOST_KEY, "$1obfs-host=")
+        )
     }
 
     private fun normalizeTransport(outbound: Outbound): Outbound {

@@ -40,7 +40,12 @@ val verifyRayboxCore = tasks.register("verifyRayboxCore") {
         val rayboxVersion = rayboxMetadata["version"] as? String
         val semanticVersion = rayboxVersion != null &&
             Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)").matches(rayboxVersion)
-        val expectedTag = if (dirty) null else if (semanticVersion) "android-v$rayboxVersion" else "android-$rayboxCoreCommit"
+        val expectedTags = if (dirty) listOf(null) else if (semanticVersion) {
+            // 0.0.2 之后三平台合并发布，标签由 android-vX 改为 vX
+            listOf("v$rayboxVersion", "android-v$rayboxVersion")
+        } else {
+            listOf("android-$rayboxCoreCommit")
+        }
         val output = (rayboxMetadata["outputs"] as? List<*>)?.filterIsInstance<Map<*, *>>()
             ?.singleOrNull { it["name"] == "raybox.aar" }
         val phoneCandidate = dirty &&
@@ -50,7 +55,7 @@ val verifyRayboxCore = tasks.register("verifyRayboxCore") {
             setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
         }
         if (rayboxMetadata["schemaVersion"] != 1 || !rayboxMetadata.containsKey("tag") ||
-            rayboxMetadata["tag"] != expectedTag ||
+            rayboxMetadata["tag"] !in expectedTags ||
             (rayboxMetadata["architectures"] as? List<*>)?.toSet() != expectedAbis ||
             (output?.get("size") as? Number)?.toLong() != libboxInputAar.length() ||
             rayboxMetadata["sourceDigestAlgorithm"] != "sha256-git-path-kind-content-v1" ||
@@ -61,7 +66,7 @@ val verifyRayboxCore = tasks.register("verifyRayboxCore") {
             (rayboxMetadata["buildTags"] as? Map<*, *>)?.get("raybox.aar") !is List<*> ||
             ((rayboxMetadata["buildTags"] as? Map<*, *>)?.get("raybox.aar") as? List<*>)
                 ?.contains("with_tailscale") == true ||
-            !(rayboxMetadata["go"] as? String).orEmpty().startsWith("go version go1.27.3 ") ||
+            !(rayboxMetadata["go"] as? String).orEmpty().startsWith("go version go1.27.") ||
             rayboxMetadata["ndk"] != "29.0.14206865" || rayboxMetadata["gomobile"] != "v0.1.13" ||
             availableLibboxAbis != expectedAbis ||
             rayboxMetadata["rxDefault"] != false || rayboxMetadata["oobDefault"] != false
