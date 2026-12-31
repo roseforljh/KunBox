@@ -153,6 +153,8 @@ internal fun SingBoxService.initCommandManager() {
         }
     })
     commandManager.setKernelLogObserver { message ->
+        // 仅含健康信号关键词的日志才派发协程，避免高频正常日志风暴创建大量协程。
+        if (!HealthSignalAggregator.mightCarryHealthSignal(message)) return@setKernelLogObserver
         serviceScope.launch(Dispatchers.IO) {
             handleKernelLogForHealthSignal(message)
         }

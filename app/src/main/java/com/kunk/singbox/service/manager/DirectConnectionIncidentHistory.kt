@@ -4,7 +4,7 @@ import android.content.Context
 import com.google.gson.Gson
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
+import java.util.ArrayDeque
 
 internal data class DirectConnectionIncident(
     val timestampEpochMs: Long,
@@ -31,25 +31,57 @@ internal class DirectConnectionIncidentHistory(
     )
 
     private val gson = Gson()
-    private val seenConnectionIds = ConcurrentHashMap.newKeySet<String>()
+    // 有界去重集合，防止长驻 VPN 时 seenConnectionIds 无限增长。
+    private val seenConnectionIds = LinkedHashSet<String>(MAX_SEEN_CONNECTION_IDS)
+    private var cachedIncidents: ArrayDeque<DirectConnectionIncident>? = null
     private val salt = saltValue.toByteArray(Charsets.UTF_8)
 
     @Synchronized
     fun recordNew(events: List<ConnectionTrafficEventData>): List<DirectConnectionIncident> {
-        val incidents = events.asSequence()
-            .filter { it.type == ConnectionTrafficAttributor.EVENT_NEW }
-            .filter { event -> event.outbound == "direct" || "direct" in event.chain || "direct" in event.tags }
-            .filter { seenConnectionIds.add(it.id) }
-            .map(::toIncident)
-            .toList()
+        val incidents = buildList {
+            for (event in events) {
+                if (isDirectNewEvent(event) && rememberSeenConnectionIdLocked(event.id)) {
+                    add(toIncident(event))
+                }
+            }
+        }
         if (incidents.isEmpty()) return emptyList()
-        val retained = (read() + incidents).takeLast(maxSnapshots)
-        writeAtomically(retained)
+        val retained = ensureCachedIncidentsLocked()
+        incidents.forEach { incident ->
+            retained.addLast(incident)
+            while (retained.size > maxSnapshots) {
+                retained.removeFirst()
+            }
+        }
+        writeAtomically(retained.toList())
         return incidents
     }
 
     @Synchronized
     fun read(): List<DirectConnectionIncident> {
+        return readFromDisk()
+    }
+
+    private fun ensureCachedIncidentsLocked(): ArrayDeque<DirectConnectionIncident> {
+        cachedIncidents?.let { return it }
+        val loaded = ArrayDeque<DirectConnectionIncident>(maxSnapshots)
+        readFromDisk().takeLast(maxSnapshots).forEach(loaded::addLast)
+        cachedIncidents = loaded
+        return loaded
+    }
+
+    private fun rememberSeenConnectionIdLocked(connectionId: String): Boolean {
+        if (!seenConnectionIds.add(connectionId)) return false
+        while (seenConnectionIds.size > MAX_SEEN_CONNECTION_IDS) {
+            val iterator = seenConnectionIds.iterator()
+            if (!iterator.hasNext()) break
+            iterator.next()
+            iterator.remove()
+        }
+        return true
+    }
+
+    private fun readFromDisk(): List<DirectConnectionIncident> {
         if (!historyFile.isFile) return emptyList()
         return historyFile.useLines(Charsets.UTF_8) { lines ->
             lines.filter(String::isNotBlank)
@@ -57,6 +89,15 @@ internal class DirectConnectionIncidentHistory(
                     runCatching { gson.fromJson(line, DirectConnectionIncident::class.java) }.getOrNull()
                 }
                 .toList()
+        }
+    }
+
+    companion object {
+        internal const val MAX_SEEN_CONNECTION_IDS = 2048
+
+        internal fun isDirectNewEvent(event: ConnectionTrafficEventData): Boolean {
+            return event.type == ConnectionTrafficAttributor.EVENT_NEW &&
+                (event.outbound == "direct" || "direct" in event.chain || "direct" in event.tags)
         }
     }
 

@@ -117,12 +117,18 @@ internal fun SingBoxService.onCreateRuntime() {
     screenStateManager.registerActivityLifecycleCallbacks(application)
 }
 
+@Suppress("DEPRECATION")
 internal fun SingBoxService.onTrimMemoryRuntime(level: Int) {
-
     when (level) {
         android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
             screenStateManager.onAppBackground()
         }
+    }
+    if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+        val isCritical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        NetworkClient.clearConnectionPool()
+        ConfigRepository.trimMemoryIfInitialized(keepActiveOnly = !isCritical)
     }
 }
 

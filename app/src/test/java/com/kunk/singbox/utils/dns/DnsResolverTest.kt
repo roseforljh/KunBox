@@ -1,8 +1,16 @@
 package com.kunk.singbox.utils.dns
 
+import com.kunk.singbox.utils.NetworkClient
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * DnsResolver 单元测试
@@ -116,5 +124,68 @@ class DnsResolverTest {
         )
 
         assertTrue(results.isEmpty())
+    }
+
+    @Test
+    fun testDefaultClientReusesSharedNetworkClientPoolAndDispatcher() {
+        val resolver = DnsResolver()
+        assertSame(NetworkClient.client.dispatcher, resolver.httpClientForTest.dispatcher)
+        assertSame(NetworkClient.client.connectionPool, resolver.httpClientForTest.connectionPool)
+    }
+
+    @Test
+    fun testResolveUsesTtlCacheUntilExpiredOrCleared() = runBlocking {
+        val requestCount = AtomicInteger(0)
+        val nowMs = AtomicLong(1_000L)
+        val responseBytes = byteArrayOf(
+            0x12, 0x34,
+            0x81.toByte(), 0x80.toByte(),
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00,
+            0x00, 0x00,
+            0x07, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
+            'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+            0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+            0x00,
+            0x00, 0x01,
+            0x00, 0x01,
+            0xc0.toByte(), 0x0c,
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00, 0x00, 0x3c,
+            0x00, 0x04,
+            0x5d, 0xb8.toByte(), 0xd8.toByte(), 0x22
+        )
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                requestCount.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(responseBytes.toResponseBody("application/dns-message".toMediaType()))
+                    .build()
+            }
+            .build()
+        val resolver = DnsResolver(client = mockClient, clockMs = nowMs::get)
+
+        val first = resolver.resolve("example.com", DnsResolver.DOH_CLOUDFLARE)
+        val second = resolver.resolve("EXAMPLE.COM", DnsResolver.DOH_CLOUDFLARE)
+        assertEquals("93.184.216.34", first.ip)
+        assertEquals("93.184.216.34", second.ip)
+        assertEquals(1, requestCount.get())
+
+        // 超过 60s TTL 后应重新查询
+        nowMs.addAndGet(61_000L)
+        val third = resolver.resolve("example.com", DnsResolver.DOH_CLOUDFLARE)
+        assertEquals("93.184.216.34", third.ip)
+        assertEquals(2, requestCount.get())
+
+        // 手动清缓存后应重新查询
+        resolver.clearCache()
+        resolver.resolve("example.com", DnsResolver.DOH_CLOUDFLARE)
+        assertEquals(3, requestCount.get())
     }
 }

@@ -452,6 +452,21 @@ internal fun ConfigRepository.cleanupExpiredCache(now: Long = System.currentTime
     }
 }
 
+internal fun ConfigRepository.trimMemory(keepActiveOnly: Boolean = true) {
+    val activeId = _activeProfileId.value
+    synchronized(configCache) {
+        val iterator = configCache.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (!keepActiveOnly || entry.key != activeId) {
+                iterator.remove()
+                configCacheAccessTimes.remove(entry.key)
+            }
+        }
+    }
+    dnsResolver.clearCache()
+}
+
 internal fun ConfigRepository.saveProfiles() {
     saveProfilesJob?.cancel()
     saveProfilesJob = scope.launch {
@@ -830,18 +845,15 @@ internal suspend fun ConfigRepository.testRegularOutboundsLatency(
     results: MutableMap<String, SavedNodeLatency>,
     onNodeComplete: ((nodeId: String, latencyMs: Long) -> Unit)?
 ) {
-    if (infos.isEmpty()) return
-
-    infos.forEach { info ->
-        val probeTag = ConfigRepository.buildLatencyProbeTag(info.nodeId)
+    // 同一订阅共用 DNS 与依赖出站，整批只启动一次临时内核
+    infos.groupBy { it.profileId }.values.forEach { group ->
+        val infoByTag = group.associateBy { ConfigRepository.buildLatencyProbeTag(it.nodeId) }
         singBoxCore.testOutboundsLatency(
-            outbounds = listOf(info.outbound.copy(tag = probeTag)),
-            allOutbounds = info.allOutbounds,
-            dnsConfig = info.dnsConfig
+            outbounds = infoByTag.map { (tag, info) -> info.outbound.copy(tag = tag) },
+            allOutbounds = group.first().allOutbounds,
+            dnsConfig = group.first().dnsConfig
         ) { tag, latency ->
-            if (tag == probeTag) {
-                recordLatencyResult(info, latency, results, onNodeComplete)
-            }
+            infoByTag[tag]?.let { recordLatencyResult(it, latency, results, onNodeComplete) }
         }
     }
 }

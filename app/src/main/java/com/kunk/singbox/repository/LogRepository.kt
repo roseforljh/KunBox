@@ -563,6 +563,7 @@ class LogRepository private constructor() {
         private const val UNINITIALIZED_GENERATION = -1L
         private const val PRESERVED_DIAGNOSTIC_MARKER = "[Recovery]"
         private const val LIFECYCLE_DIAGNOSTIC_MARKER = "[Lifecycle]"
+        private val PRESERVED_EXTRA_MARKERS = arrayOf("[COMMAND_LOG]", "[COMMAND_DIAG]", "[Startup]")
 
         private val processFileLock = Any()
 
@@ -589,7 +590,7 @@ class LogRepository private constructor() {
                 line.contains("[CONNECTION_STORM]") ||
                 line.contains("[HOT_SWITCH]") ||
                 line.contains("[HotReload]") ||
-                listOf("[COMMAND_LOG]", "[COMMAND_DIAG]", "[Startup]").any(line::contains) ||
+                PRESERVED_EXTRA_MARKERS.any(line::contains) ||
                 line.contains(" resource_fd ") ||
                 line.contains(" resource_fd_breakdown ") ||
                 line.contains(" resource_exhausted ") ||

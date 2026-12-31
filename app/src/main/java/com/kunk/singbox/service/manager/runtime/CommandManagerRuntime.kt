@@ -394,7 +394,10 @@ internal fun CommandManager.createClientHandler(
             if (!events.reset && eventData.isEmpty()) return
             val runtimeMappings = NodeProtectionStore.runtimeMappings()
             recordDirectIncidents(eventData)
-            if (events.reset) connectionTrafficAttributor.clear()
+            if (events.reset) {
+                connectionTrafficAttributor.clear()
+                applicationRouteTraceSignatures.clear()
+            }
             recordApplicationRouteTrace(eventData, runtimeMappings)
             enforceConnectionStormGuard(
                 connectionStormGuard.observe(
@@ -546,8 +549,11 @@ internal fun CommandManager.createConnectedCommandClient(
 }
 
 internal fun CommandManager.recordDirectIncidents(events: List<ConnectionTrafficEventData>) {
+    // 仅存在新直连事件时才派发 IO 协程，避免每秒连接快照无谓分配协程。
+    val directNewEvents = events.filter(DirectConnectionIncidentHistory::isDirectNewEvent)
+    if (directNewEvents.isEmpty()) return
     serviceScope.launch(Dispatchers.IO) {
-        runCatching { directConnectionIncidentHistory.recordNew(events) }
+        runCatching { directConnectionIncidentHistory.recordNew(directNewEvents) }
             .onSuccess { incidents ->
                 incidents.filter { it.routeRuleSemantic == "unknown" }.forEach { incident ->
                     LogRepository.getInstance().addAlwaysLog(
@@ -646,6 +652,7 @@ internal fun CommandManager.processConnections(connections: Connections) {
     var newestConnection: io.raybox.raybox.Connection? = null
     val ids = ArrayList<String>(64)
     val egressCounts = LinkedHashMap<String, Int>()
+    val resolvedTagNames = HashMap<String, String?>()
     val configRepo = ConfigRepository.getInstance(context)
 
     while (iterator.hasNext()) {
@@ -663,15 +670,14 @@ internal fun CommandManager.processConnections(connections: Connections) {
             ids.add(id)
         }
 
-        var candidateTag: String? = outbound
-        if (candidateTag.isNullOrBlank()) {
-            candidateTag = null
-        }
-
-        if (!candidateTag.isNullOrBlank()) {
-            val resolved = callbacks?.resolveEgressNodeName(candidateTag)
-                ?: configRepo.resolveNodeNameFromOutboundTag(candidateTag)
-                ?: candidateTag
+        val candidateTag = outbound?.takeIf { it.isNotBlank() }
+        if (candidateTag != null) {
+            // 单次连接快照内复用标签解析结果，避免每条连接重复线性扫描节点列表。
+            val resolved = resolvedTagNames.getOrPut(candidateTag) {
+                callbacks?.resolveEgressNodeName(candidateTag)
+                    ?: configRepo.resolveNodeNameFromOutboundTag(candidateTag)
+                    ?: candidateTag
+            }
             if (!resolved.isNullOrBlank()) {
                 egressCounts[resolved] = (egressCounts[resolved] ?: 0) + 1
             }
@@ -704,16 +710,14 @@ internal fun CommandManager.processConnections(connections: Connections) {
     var newNode: String? = null
     if (newestConnection != null) {
         val chainIter = newestConnection.chain()
-        val chainList = mutableListOf<String>()
         if (chainIter != null) {
             while (chainIter.hasNext()) {
                 val tag = chainIter.next()
                 if (!tag.isNullOrBlank()) {
-                    chainList.add(tag)
+                    newNode = tag
                 }
             }
         }
-        newNode = chainList.lastOrNull()
     }
 
     if (newNode != activeConnectionNode || labelChanged) {

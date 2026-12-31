@@ -2,6 +2,7 @@ package com.kunk.singbox
 
 import android.app.ActivityManager
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
@@ -11,6 +12,8 @@ import androidx.core.content.ContextCompat
 import androidx.work.Configuration
 import com.kunk.singbox.lifecycle.AppLifecycleObserver
 import com.kunk.singbox.receiver.PackageRemovedReceiver
+import com.kunk.singbox.repository.ConfigRepository
+import com.kunk.singbox.repository.InstalledAppsRepository
 import com.kunk.singbox.repository.LogRepository
 import com.kunk.singbox.repository.SettingsRepository
 import com.kunk.singbox.service.RuleSetAutoUpdateWorker
@@ -19,6 +22,7 @@ import com.kunk.singbox.service.VpnKeepaliveWorker
 import com.kunk.singbox.service.manager.NetworkAutoSwitchManager
 import com.kunk.singbox.utils.DefaultNetworkListener
 import com.kunk.singbox.utils.LocaleHelper
+import com.kunk.singbox.utils.NetworkClient
 import com.tencent.mmkv.MMKV
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +109,28 @@ class SingBoxApplication : Application(), Configuration.Provider {
             cleanupOrphanedTempFiles()
             cleanupOrphanedLibboxDirs()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val isCritical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            InstalledAppsRepository.trimMemoryIfInitialized(clearAll = true)
+            ConfigRepository.trimMemoryIfInitialized(keepActiveOnly = !isCritical)
+            NetworkClient.clearConnectionPool()
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            InstalledAppsRepository.trimMemoryIfInitialized(clearAll = false)
+            ConfigRepository.trimMemoryIfInitialized(keepActiveOnly = true)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        InstalledAppsRepository.trimMemoryIfInitialized(clearAll = true)
+        ConfigRepository.trimMemoryIfInitialized(keepActiveOnly = false)
+        NetworkClient.clearConnectionPool()
     }
 
     internal fun isMainProcess(): Boolean {

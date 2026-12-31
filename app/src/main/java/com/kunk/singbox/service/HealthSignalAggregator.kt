@@ -52,6 +52,7 @@ internal class HealthSignalAggregator(
     @Synchronized
     @Suppress("ReturnCount")
     fun observeKernelLog(line: String, nowMs: Long): HealthSignal? {
+        if (!mightCarryHealthSignal(line)) return null
         val normalizedLine = stripAnsi(line)
         if (normalizedLine.contains("too many open files", ignoreCase = true)) {
             return HealthSignal(
@@ -61,14 +62,20 @@ internal class HealthSignalAggregator(
                 lastAtMs = nowMs
             )
         }
-        trimRouteBindings(nowMs)
-        observeDnsRoute(normalizedLine, nowMs)
-        parseDnsFailure(normalizedLine, nowMs)?.let { failure ->
-            dnsFailures.addLast(failure)
-            observedDnsFailureAtMs.addLast(nowMs)
-            trimFailures(nowMs)
-            trimObservedFailures(nowMs)
-            resolveDnsSignal(nowMs)?.let { return it }
+        if (queryDnsServer.isNotEmpty()) {
+            trimRouteBindings(nowMs)
+        }
+        if (normalizedLine.contains("route(dns-remote-")) {
+            observeDnsRoute(normalizedLine, nowMs)
+        }
+        if (normalizedLine.contains("exchange failed", ignoreCase = true)) {
+            parseDnsFailure(normalizedLine, nowMs)?.let { failure ->
+                dnsFailures.addLast(failure)
+                observedDnsFailureAtMs.addLast(nowMs)
+                trimFailures(nowMs)
+                trimObservedFailures(nowMs)
+                resolveDnsSignal(nowMs)?.let { return it }
+            }
         }
 
         if (!isTransportFailureLine(normalizedLine)) return null
@@ -182,10 +189,22 @@ internal class HealthSignalAggregator(
     }
 
     private fun stripAnsi(line: String): String {
+        if ('\u001B' !in line) return line
         return ANSI_ESCAPE_REGEX.replace(line, "")
     }
 
     companion object {
+        /** 零正则快速预检，过滤无关内核日志，避免为每条日志派发协程与正则匹配。 */
+        fun mightCarryHealthSignal(line: String): Boolean {
+            if (line.contains("ERROR") || line.contains("route(dns-remote-")) return true
+            if ((line.contains("iles") || line.contains("ILES")) &&
+                line.contains("too many open files", ignoreCase = true)
+            ) {
+                return true
+            }
+            return (line.contains("dns:") || line.contains("DNS:")) &&
+                line.contains("exchange failed", ignoreCase = true)
+        }
         private val ANSI_ESCAPE_REGEX = Regex("\u001B\\[[;?0-9]*[ -/]*[@-~]")
         private val QUERY_ID_REGEX = Regex("""\[(\d+)\s+[^\]]+]""")
         private val DNS_ROUTE_REGEX = Regex("""route\((dns-remote-[^)]+)\)""")

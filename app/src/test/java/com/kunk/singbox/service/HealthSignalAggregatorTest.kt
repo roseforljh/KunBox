@@ -1,6 +1,7 @@
 package com.kunk.singbox.service
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -280,5 +281,26 @@ class HealthSignalAggregatorTest {
 
         assertTrue(summary.contains("diagnosis=active_probe_failed"))
         assertTrue(summary.contains("failures=3"))
+    }
+
+    @Test
+    fun prefilterSkipsRoutineLogsAndAcceptsSignalCandidates() {
+        assertFalse(HealthSignalAggregator.mightCarryHealthSignal("INFO [123 1ms] inbound/tun: accepted tcp"))
+        assertFalse(HealthSignalAggregator.mightCarryHealthSignal("DEBUG [123 0ms] router: match[1] => direct"))
+        assertTrue(
+            HealthSignalAggregator.mightCarryHealthSignal(
+                "DEBUG [74 0ms] dns: match[27] => route(dns-remote-hy2-test)"
+            )
+        )
+        assertTrue(
+            HealthSignalAggregator.mightCarryHealthSignal(
+                "[11:36:49] \u001B[31mERROR\u001B[0m[1362] outbound/vless[node-a]: i/o timeout"
+            )
+        )
+        assertTrue(
+            HealthSignalAggregator.mightCarryHealthSignal(
+                "WARN fcntl: Too Many Open Files"
+            )
+        )
     }
 }
