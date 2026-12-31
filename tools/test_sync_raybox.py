@@ -227,6 +227,41 @@ class CandidateInstallChecks(unittest.TestCase):
         self.assertEqual((self.libs / "raybox.aar").read_bytes(), b"original core")
         self.assertFalse((self.libs / "raybox-build.json").exists())
 
+    def test_release_tag_installs_unified_android_manifest_and_versioned_aars(self):
+        self.identity["dirty"] = False
+        self.manifest["dirty"] = False
+        self.manifest["version"] = "0.0.7"
+        self.manifest["tag"] = "v0.0.7"
+        self.manifest["versionedOutputs"] = [
+            {"name": "raybox-android-0.0.7-standard.aar"},
+            {"name": "raybox-android-0.0.7-legacy.aar"},
+        ]
+        def download(command, check):
+            destination = Path(command[command.index("--dir") + 1])
+            if "android-build.json" in command:
+                (destination / "android-build.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+            else:
+                (destination / "raybox-android-0.0.7-standard.aar").write_bytes(b"raybox.aar")
+                (destination / "raybox-android-0.0.7-legacy.aar").write_bytes(b"raybox-legacy.aar")
+        with patch.object(sync.subprocess, "check_output", return_value=self.identity["commit"]), \
+                patch.object(sync.subprocess, "run", side_effect=download):
+            result = sync.install_release_tag(self.source, self.project, "v0.0.7")
+        self.assertFalse(result["dirty"])
+        self.assertEqual((self.libs / "raybox.aar").read_bytes(), b"raybox.aar")
+        self.assertEqual((self.libs / "raybox-legacy.aar").read_bytes(), b"raybox-legacy.aar")
+        installed_meta = json.loads((self.libs / "raybox-build.json").read_text(encoding="utf-8"))
+        self.assertEqual(installed_meta["tag"], "v0.0.7")
+
+    def test_release_tag_rejects_invalid_tag_and_mismatched_checkout(self):
+        with self.assertRaisesRegex(ValueError, "valid RayBox release tag"):
+            sync.install_release_tag(self.source, self.project, "main")
+        with patch.object(sync.subprocess, "check_output", side_effect=[self.identity["commit"], "c" * 40]), \
+                patch.object(sync.subprocess, "run") as download:
+            with self.assertRaisesRegex(ValueError, "release tag"):
+                sync.install_release_tag(self.source, self.project, "v0.0.7")
+            download.assert_not_called()
+        self.assertEqual((self.libs / "raybox.aar").read_bytes(), b"original core")
+
 
 if __name__ == "__main__":
     unittest.main()
